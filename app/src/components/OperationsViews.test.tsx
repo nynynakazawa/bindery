@@ -52,6 +52,7 @@ it("lists held secrets only in attention and keeps conflict and stop indicators"
   expect(syncPresentation({ ...sync, ...held }, false).attention).toBe(true);
   expect(syncPresentation({ ...sync, conflict_paths: ["drafts/copy.md"] }, false).attention).toBe(true);
   expect(syncPresentation({ ...sync, git: "blocked" }, false).attention).toBe(true);
+  expect(syncPresentation({ ...sync, git: "offline", last_error: "Operation timed out" }, false).attention).toBeFalsy();
 });
 
 it("gives the overview an attention badge only when there is work to review", () => {

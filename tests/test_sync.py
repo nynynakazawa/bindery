@@ -1240,9 +1240,51 @@ def test_sync_returns_blocked_on_vault_lock_timeout_without_writing(tmp_path, mo
         yield
 
     monkeypatch.setattr(sync, "vault_lock", timeout)
+    before = sync.paths_for(config).state.read_bytes()
     result = sync.run_sync(config)
     assert result.exit_code == 2
     assert not sync.paths_for(config).transaction.exists()
+    # The run that holds the lock owns the state; a skipped run must not mark it stopped.
+    assert sync.paths_for(config).state.read_bytes() == before
+    assert result.status["git"] != "blocked" and not result.status["blocked_reason"]
+    assert result.status["skipped"]
+
+
+def test_sync_reports_an_unreachable_remote_as_offline_not_error(tmp_path, monkeypatch):
+    vault = tmp_path / "vault"
+    vault.mkdir()
+    config = Config.resolve(vault=vault, state_dir=tmp_path / "state", semantic=False)
+    remote = _bare(tmp_path)
+    assert sync.init_sync(config, str(remote), write=True).exit_code == 0
+
+    def unreachable(paths):
+        raise sync.SyncError("ssh: connect to host 100.91.154.26 port 22: Operation timed out "
+                             "fatal: Could not read from remote repository.")
+
+    monkeypatch.setattr(sync, "_fetch", unreachable)
+    result = sync.run_sync(config)
+    assert result.exit_code == 1
+    assert result.status["git"] == "offline"
+    assert not result.status["blocked_reason"]
+    assert "Operation timed out" in result.status["error"]
+
+    # Recovery clears it like any other run.
+    monkeypatch.undo()
+    assert sync.run_sync(config).status["git"] == "ok"
+
+
+@pytest.mark.parametrize("message, offline", [
+    ("Connection timed out during banner exchange", True),
+    ("Read from remote host x: Operation timed out client_loop: send disconnect: Broken pipe", True),
+    ("Connection reset by 100.91.154.26 port 22", True),
+    ("ssh: Could not resolve hostname nakazawaserver: nodename nor servname provided", True),
+    ("Timeout, server 100.91.154.26 not responding.", True),
+    ("Permission denied (publickey).", False),
+    ("Host key verification failed.", False),
+    ("fatal: '/x.git' does not appear to be a git repository", False),
+])
+def test_offline_errors_are_transport_only(message, offline):
+    assert sync._is_offline_error(message) is offline
 
 
 

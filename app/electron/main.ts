@@ -129,7 +129,8 @@ function syncNow(): Promise<BinderySnapshot> {
   pendingSync = (async () => {
     const result = await binderyJson<{ exit_code: number; status?: SyncInfo }>(["sync", "--json"], { exit_code: 1 }, { timeout: 120_000 });
     const sync = await getSync(result.status);
-    if (!result.status || (result.exit_code !== 0 && !sync.error && !sync.last_error && !sync.blocked_reason)) {
+    // "skipped" means another scheduled run held the lock; that run reports its own result.
+    if (!result.status || (result.exit_code !== 0 && !result.status.skipped && !sync.error && !sync.last_error && !sync.blocked_reason)) {
       failedSync = { attempted: sync.last_attempt, succeeded: sync.last_success, syncId: sync.sync_id };
     }
     void appendSafeLog(`bindery sync exited=${result.exit_code}`);

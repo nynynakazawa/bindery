@@ -87,7 +87,8 @@ export function SyncView({ snapshot, syncing, error, retry, refresh, goSettings,
   const stopped = state === "blocked" || state === "error";
   const scheduler = t(`sync.scheduler.${sync.scheduler}`);
   const interval = sync.interval_seconds != null ? ` · ${t("sync.interval", { count: sync.interval_seconds })}` : "";
-  const lastError = error || sync.error || sync.last_error;
+  const offline = state === "offline";
+  const lastError = error || (offline ? null : sync.error || sync.last_error);
 
   return <div className="section-stack">
     <Panel className="sync-summary">
@@ -97,6 +98,7 @@ export function SyncView({ snapshot, syncing, error, retry, refresh, goSettings,
     </Panel>
     {lastError && <Problem title={t("sync.loadError")} detail={lastError} retry={sync.configured ? retry : refresh}
       action={<Button color="inherit" onClick={() => void run(window.bindery.openLog)}>{t("actions.openLog")}</Button>} />}
+    {offline && !syncing && <div className="notice"><span>{t("sync.state.offline")}</span></div>}
     {!sync.configured && !sync.error && <div className="notice"><span>{t("sync.unconfigured")}</span><Button color="inherit" onClick={goSettings}>{t("sync.configure")}</Button></div>}
     <div id="sync-attention">
       {syncAttentionCount(sync) ? <Panel title={t("sync.attention")}>

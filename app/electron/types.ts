@@ -35,7 +35,7 @@ export interface ClientsInfo {
   error: string | null;
 }
 
-export type SyncGitState = "ok" | "error" | "blocked" | "never";
+export type SyncGitState = "ok" | "error" | "blocked" | "offline" | "never";
 export type SyncIndexState = "ok" | "error" | "skipped" | "never";
 export type SchedulerState = "installed" | "absent";
 
@@ -51,6 +51,8 @@ export interface SyncInfo {
   index: SyncIndexState;
   last_error: string | null;
   blocked_reason: string | null;
+  /** Set when this run did not start because another sync held the lock. */
+  skipped?: string | null;
   conflicts: number;
   held_secrets: number;
   held_paths?: string[];

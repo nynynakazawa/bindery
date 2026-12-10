@@ -269,10 +269,39 @@ def _git_env() -> dict[str, str]:
     env = os.environ.copy()
     env.update({
         "GIT_TERMINAL_PROMPT": "0",
-        "GIT_SSH_COMMAND": "ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=10",
+        # ServerAlive* ends a connection whose peer went quiet (the Mac slept,
+        # Tailscale dropped) in about 45 s instead of the 600 s git timeout.
+        "GIT_SSH_COMMAND": (
+            "ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=10"
+            " -o ServerAliveInterval=15 -o ServerAliveCountMax=3"
+        ),
         "GIT_CONFIG_NOSYSTEM": "1",
     })
     return env
+
+
+# Transport failures that mean "the peer cannot be reached right now", not
+# "something is wrong with the vault or the repository". The scheduler runs
+# during DarkWake while the network is still down, so these are routine and
+# clear on their own at the next run.
+_OFFLINE_MARKERS = (
+    "operation timed out",
+    "connection timed out",
+    "timed out during banner exchange",
+    "network is unreachable",
+    "no route to host",
+    "could not resolve hostname",
+    "connection reset by",
+    "connection closed by remote host",
+    "broken pipe",
+    "not responding",
+    "host is down",
+)
+
+
+def _is_offline_error(message: str) -> bool:
+    lowered = message.lower()
+    return any(marker in lowered for marker in _OFFLINE_MARKERS)
 
 
 def _git_options(paths: SyncPaths) -> list[str]:
@@ -2095,11 +2124,12 @@ def run_sync(config, *, allow_public_host: bool = False, key_store: str | None =
             raise SyncBlocked("vault changed during application; three rescans were exhausted")
         raise SyncError("sync attempts exhausted")
     except LockTimeout as exc:
-        state.update({"git": "blocked", "blocked_reason": "vault or sync lock timeout", "last_error": _short_error(exc)})
-        _save_state(paths, state)
-        status = _status_from_state(config, state, include_paths=include_paths)
-        status["error"] = _short_error(exc)
-        return SyncResult(2, status, _short_error(exc))
+        # Another sync or index run holds the lock and owns the state file.
+        # Writing "blocked" here would race with it and show a stop that is
+        # not one; report the skip and leave the state to the running owner.
+        status = _status_from_state(config, include_paths=include_paths)
+        status["skipped"] = _short_error(exc)
+        return SyncResult(2, status, "another sync is running; skipped")
     except SyncBlocked as exc:
         state.update({"git": "blocked", "blocked_reason": _short_error(exc), "last_error": _short_error(exc)})
         _save_state(paths, state)
@@ -2107,7 +2137,8 @@ def run_sync(config, *, allow_public_host: bool = False, key_store: str | None =
         status["error"] = _short_error(exc)
         return SyncResult(2, status, _short_error(exc))
     except (SyncError, OSError) as exc:
-        state.update({"git": "error", "last_error": _short_error(exc)})
+        offline = _is_offline_error(str(exc))
+        state.update({"git": "offline" if offline else "error", "last_error": _short_error(exc)})
         _save_state(paths, state)
         status = _status_from_state(config, state, include_paths=include_paths)
         status["error"] = _short_error(exc)
