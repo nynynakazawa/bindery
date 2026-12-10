@@ -45,6 +45,8 @@ describe("renderer presentation helpers", () => {
     expect(formatSyncState(sync({ git: "ok" }))).toBe("ok");
     expect(formatSyncState(sync({ git: "error" }))).toBe("error");
     expect(formatSyncState(sync({ git: "ok", blocked_reason: "tampered" }))).toBe("blocked");
+    expect(formatSyncState(sync({ git: "offline", last_error: "ssh: connect to host x port 22: Operation timed out" }))).toBe("offline");
+    expect(syncAttentionCount(sync({ git: "offline", last_error: "timed out" }))).toBe(0);
   });
 
   it("counts reviewable sync issues and excludes synced secret warnings", () => {
