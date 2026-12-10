@@ -16,8 +16,11 @@ export function formatConnectedCliNames(clients: ClientsInfo): string[] {
   return [...new Set(names)];
 }
 
-export function formatSyncState(sync: SyncInfo): "ok" | "error" | "blocked" | "never" {
+export function formatSyncState(sync: SyncInfo): "ok" | "error" | "blocked" | "offline" | "never" {
   if (sync.blocked_reason || sync.git === "blocked") return "blocked";
+  // The remote was unreachable (sleep, no network). The scheduler retries on
+  // its own, so this is neither a stop nor something to review.
+  if (sync.git === "offline" && sync.index !== "error") return "offline";
   if (sync.git === "error" || sync.index === "error" || sync.error || sync.last_error) return "error";
   if (sync.git === "ok") return "ok";
   return "never";
