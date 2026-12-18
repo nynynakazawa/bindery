@@ -6,6 +6,7 @@ import pytest
 
 from bindery import sync
 from bindery.cli import main
+from bindery.config import Config
 from bindery.dashboard import MAX_NOTE_BYTES, payload
 from bindery.indexer import reindex
 from bindery.store import Store
@@ -86,6 +87,131 @@ def test_dashboard_uses_registered_vault(config, tmp_path, monkeypatch, capsys, 
         "path": "note.md", "title": "Registered", "frontmatter": {}, "body": "# Registered",
         "mtime": (config.vault / "note.md").stat().st_mtime,
     })
+
+
+@pytest.mark.parametrize("vault_source", ["args", "env"])
+def test_plain_index_and_search_use_registered_vault(tmp_path, monkeypatch, capsys, vault_source):
+    home = tmp_path / "home"
+    home.mkdir()
+    vault = tmp_path / "registered-vault"
+    vault.mkdir()
+    state = tmp_path / "registered-state"
+    empty_cwd = tmp_path / "empty-cwd"
+    empty_cwd.mkdir()
+    monkeypatch.setattr("pathlib.Path.home", lambda: home)
+    monkeypatch.chdir(empty_cwd)
+    for setting in ("VAULT", "STATE_DIR", "INCLUDE", "EXCLUDE"):
+        monkeypatch.delenv(f"BINDERY_{setting}", raising=False)
+    write_note(vault, "work/registered.md", "# Registered note\n\nQuasar passage from registered vault.")
+    write_note(vault, "outside/hidden.md", "# Hidden note\n\nQuasar outside the allowlist.")
+    write_note(vault, "work/private/hidden.md", "# Hidden note\n\nQuasar inside the excluded directory.")
+    env = {
+        "BINDERY_STATE_DIR": str(state),
+        "BINDERY_INCLUDE": "work",
+        "BINDERY_EXCLUDE": "work/private",
+    }
+    args = ["serve"]
+    if vault_source == "env":
+        env["BINDERY_VAULT"] = str(vault)
+    else:
+        args += ["--vault", str(vault), "--incl", "work", "--excl", "work/private"]
+        del env["BINDERY_INCLUDE"], env["BINDERY_EXCLUDE"]
+    (home / ".claude.json").write_text(json.dumps({
+        "mcpServers": {"bindery": {"args": args, "env": env}},
+    }), encoding="utf-8")
+
+    assert main(["index"]) == 0
+    assert json.loads(capsys.readouterr().out)["scanned"] == 1
+    assert main(["search", "Quasar", "--project", ""]) == 0
+    output = capsys.readouterr()
+    assert "Quasar passage from registered vault" in output.out
+    assert "hidden.md" not in output.out
+    assert main(["status", "--vault", str(vault), "--state-dir", str(state), "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["notes"] == 1
+
+
+@pytest.mark.parametrize("override", ["flag", "environment"])
+def test_explicit_vault_sources_override_registered_client(
+    tmp_path, monkeypatch, override
+):
+    home = tmp_path / "home"
+    home.mkdir()
+    registered = tmp_path / "registered"
+    selected = tmp_path / "selected"
+    explicit = tmp_path / "explicit"
+    registered.mkdir()
+    selected.mkdir()
+    explicit.mkdir()
+    state = tmp_path / "state"
+    monkeypatch.setattr("pathlib.Path.home", lambda: home)
+    monkeypatch.chdir(tmp_path)
+    (home / ".claude.json").write_text(json.dumps({
+        "mcpServers": {"bindery": {"args": ["--vault", str(registered), "serve"]}}
+    }), encoding="utf-8")
+    environment_vault = selected if override == "environment" else registered
+    monkeypatch.setenv("BINDERY_VAULT", str(environment_vault))
+
+    args = ["--state-dir", str(state)]
+    expected = selected if override == "environment" else explicit
+    args += ["--vault", str(explicit)] if override == "flag" else []
+    args += ["index"]
+    assert main(args) == 0
+    assert Config.resolve(vault=expected, state_dir=state, semantic=False).db_path.exists()
+    assert not Config.resolve(vault=registered, state_dir=state, semantic=False).db_path.exists()
+    if override == "flag":
+        assert not Config.resolve(vault=selected, state_dir=state, semantic=False).db_path.exists()
+
+
+def test_unregistered_directory_keeps_memory_fallback(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    home.mkdir()
+    cwd = tmp_path / "project"
+    (cwd / "memory").mkdir(parents=True)
+    state = tmp_path / "state"
+    monkeypatch.setattr("pathlib.Path.home", lambda: home)
+    monkeypatch.chdir(cwd)
+    monkeypatch.delenv("BINDERY_VAULT", raising=False)
+    write_note(cwd / "memory", "fallback.md", "# Fallback\n\nFallback passage.")
+
+    assert main(["--state-dir", str(state), "index"]) == 0
+    assert Config.resolve(vault=cwd / "memory", state_dir=state, semantic=False).db_path.exists()
+
+
+@pytest.mark.parametrize(
+    "disagreement, message",
+    [("vault", "Registered clients disagree"), ("exclude", "Registered clients disagree"),
+     ("unreadable", "Cannot verify registered Bindery settings")],
+)
+def test_disagreeing_registered_clients_fail_before_index_write(
+    tmp_path, monkeypatch, capsys, disagreement, message
+):
+    home = tmp_path / "home"
+    home.mkdir()
+    (home / ".codex").mkdir()
+    state = tmp_path / "state"
+    first = tmp_path / "first-vault"
+    second = tmp_path / "second-vault"
+    first.mkdir()
+    second.mkdir()
+    monkeypatch.setattr("pathlib.Path.home", lambda: home)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("BINDERY_VAULT", raising=False)
+    monkeypatch.delenv("BINDERY_EXCLUDE", raising=False)
+    (home / ".claude.json").write_text(json.dumps({
+        "mcpServers": {"bindery": {"args": ["--vault", str(first), "serve"]}}
+    }), encoding="utf-8")
+    args = ["--vault", str(second)] if disagreement == "vault" else [
+        "--vault", str(first), "--exclude", "private",
+    ]
+    toml = f'[mcp_servers.bindery]\nargs = {json.dumps([*args, "serve"])}\n'
+    (home / ".codex" / "config.toml").write_text(
+        toml if disagreement != "unreadable" else "[mcp_servers.bindery",
+        encoding="utf-8",
+    )
+
+    assert main(["--state-dir", str(state), "index"]) == 2
+    assert message in capsys.readouterr().err
+    assert not state.exists()
 
 
 def test_notes_counts_and_ranking(config, capsys):

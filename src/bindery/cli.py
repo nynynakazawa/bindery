@@ -35,6 +35,11 @@ class ConfigWriteError(RuntimeError):
     """A requested configuration update could not be applied safely."""
 
 
+class _RegisteredArgumentParser(argparse.ArgumentParser):
+    def error(self, message: str) -> None:
+        raise ValueError(message)
+
+
 def _add_common(parser: argparse.ArgumentParser, *, suppress_defaults: bool = False) -> None:
     absent = argparse.SUPPRESS if suppress_defaults else None
     parser.add_argument("--vault", default=absent,
@@ -79,6 +84,13 @@ def _add_project(parser: argparse.ArgumentParser, *, suppress_defaults: bool = F
             "git remote of the working directory). Pass '' to disable scoping."
         ),
     )
+
+
+def _add_serve_options(parser: argparse.ArgumentParser) -> None:
+    _add_common(parser, suppress_defaults=True)
+    _add_project(parser, suppress_defaults=True)
+    parser.add_argument("--max-tokens", type=int, help="Default response budget.")
+    parser.add_argument("--limit", type=int, help="Default passages per search.")
 
 
 def _vault_from_registered_clients() -> str | None:
@@ -129,8 +141,80 @@ def cmd_serve(args: argparse.Namespace) -> int:
     return 0
 
 
+def _reindex_config(args: argparse.Namespace) -> Config | None:
+    """Only refresh a discovered index when clients agree on its contents and location."""
+    if _vault_is_configured(args):
+        return _config_from(args)
+
+    agreed = None
+    settings = None
+    unreadable = None
+    parser = _RegisteredArgumentParser(add_help=False)
+    _add_common(parser)
+    _add_project(parser)
+    serve_parser = parser.add_subparsers(required=True).add_parser("serve", add_help=False)
+    _add_serve_options(serve_parser)
+    # A refresh can remove notes outside its boundary, so agreeing on the
+    # vault alone is insufficient when the CLI selects one automatically.
+    for spec in _client_targets(Config.resolve(project=""), "user").values():
+        try:
+            entry = _registered_entry(spec)
+        except (OSError, ValueError, TypeError, AttributeError):
+            unreadable = spec["path"]
+            continue
+        if not entry:
+            continue
+        try:
+            registered = _parse_registered_serve(parser, entry)
+        except ValueError:
+            print(f"Cannot interpret Bindery settings in {spec['path']}. "
+                  "Specify --vault and the intended index settings explicitly.", file=sys.stderr)
+            return None
+        if not registered.vault:
+            continue
+        candidate = argparse.Namespace(**vars(args))
+        candidate.vault = registered.vault
+        for name in ("state_dir", "include", "exclude"):
+            if getattr(args, name, None) or os.environ.get(f"BINDERY_{name.upper()}", "").strip():
+                continue
+            setattr(candidate, name, getattr(registered, name))
+        config = _config_from(candidate)
+        effective = (config.vault, config.state_dir.resolve(), set(config.include), set(config.exclude))
+        if settings is not None and settings != effective:
+            print("Registered clients disagree on vault, state-dir, include or exclude. "
+                  "Specify --vault and the intended index settings explicitly.", file=sys.stderr)
+            return None
+        agreed, settings = config, effective
+    if agreed is not None and unreadable is not None:
+        print(f"Cannot verify registered Bindery settings in {unreadable}. "
+              "Specify --vault and the intended index settings explicitly.", file=sys.stderr)
+        return None
+    return agreed or _config_from(args)
+
+
+def _parse_registered_serve(parser: argparse.ArgumentParser, entry: dict) -> argparse.Namespace:
+    launch_args = entry.get("args", [])
+    env = entry.get("env", {})
+    if not isinstance(launch_args, list) or not all(isinstance(arg, str) for arg in launch_args):
+        raise ValueError("Invalid Bindery arguments")
+    if not isinstance(env, dict):
+        raise ValueError("Invalid Bindery environment")
+    if launch_args[:2] == ["-m", "bindery"]:
+        launch_args = launch_args[2:]
+    registered = parser.parse_args(launch_args or ["serve"])
+    for name in ("vault", "state_dir", "include", "exclude"):
+        value = env.get(f"BINDERY_{name.upper()}", "")
+        if not isinstance(value, str):
+            raise ValueError("Invalid Bindery setting")
+        if value.strip() and not getattr(registered, name):
+            setattr(registered, name, value.split(",") if name in {"include", "exclude"} else value.strip())
+    return registered
+
+
 def cmd_index(args: argparse.Namespace) -> int:
-    config = _config_from(args)
+    config = _reindex_config(args)
+    if config is None:
+        return 2
     store = Store(config.db_path)
     report = reindex(config, store, force=args.force)
     if args.embed:
@@ -169,7 +253,9 @@ def _embed_missing(config: Config, store: Store) -> int:
 def cmd_search(args: argparse.Namespace) -> int:
     if args.json:
         return cmd_dashboard(args)
-    config = _config_from(args)
+    config = _reindex_config(args)
+    if config is None:
+        return 2
     store = Store(config.db_path)
     reindex(config, store)
     hits, meta = search(config, store, args.query, limit=args.limit, max_tokens=args.max_tokens)
@@ -317,21 +403,28 @@ def cmd_status(args: argparse.Namespace) -> int:
     return 1 if problems else 0
 
 
-def _registered_vault(spec: dict) -> str | None:
+def _registered_entry(spec: dict) -> dict | None:
     path = Path(spec["path"])
-    if not path.is_file():
-        return None
     try:
-        if spec["format"] == "toml":
-            value = tomllib.loads(path.read_text(encoding="utf-8"))
-            entry = value.get("mcp_servers", {}).get("bindery", {})
-        else:
-            value = json.loads(path.read_text(encoding="utf-8"))
-            entry = value.get(spec["format"], {}).get("bindery", {})
+        raw = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return None
+    if spec["format"] == "toml":
+        entry = tomllib.loads(raw).get("mcp_servers", {}).get("bindery")
+    else:
+        entry = json.loads(raw).get(spec["format"], {}).get("bindery")
+    if entry is not None and not isinstance(entry, dict):
+        raise ValueError("Invalid Bindery registration")
+    return entry
+
+
+def _registered_vault(spec: dict) -> str | None:
+    try:
+        entry = _registered_entry(spec)
         args = entry.get("args", []) if isinstance(entry, dict) else []
         if "--vault" in args:
             return str(args[args.index("--vault") + 1])
-    except (OSError, UnicodeError, ValueError, KeyError, TypeError, IndexError):
+    except (OSError, ValueError, TypeError, IndexError, AttributeError):
         return None
     return None
 
@@ -1442,10 +1535,7 @@ def build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command", required=True)
 
     p_serve = sub.add_parser("serve", help="Run the MCP server on stdio (what agents launch).")
-    _add_common(p_serve, suppress_defaults=True)
-    _add_project(p_serve, suppress_defaults=True)
-    p_serve.add_argument("--max-tokens", type=int, help="Default response budget.")
-    p_serve.add_argument("--limit", type=int, help="Default passages per search.")
+    _add_serve_options(p_serve)
     p_serve.set_defaults(func=cmd_serve)
 
     p_index = sub.add_parser("index", help="Scan the vault and refresh the index.")
