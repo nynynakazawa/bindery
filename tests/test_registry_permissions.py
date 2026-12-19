@@ -166,11 +166,26 @@ def test_the_other_group_shares_one_set(config, capsys):
 @pytest.mark.parametrize("argv, error", [
     (["nonesuch", "write", "off"], "unknown_client"),
     (["claude", "delete", "off"], "unknown_permission"),
+    (["claude", "write", "invalid"], "invalid_input"),
 ])
-def test_unknown_ids_and_keys_exit_2(config, capsys, argv, error):
-    assert main(["clients", "set", *argv, "--json", "--state-dir", str(config.state_dir)]) == 2
-    payload = json.loads(capsys.readouterr().out)
-    assert payload["ok"] is False and payload["error"] == error and payload["message"]
+def test_clients_set_input_errors_follow_the_json_contract(config, capsys, argv, error):
+    assert main(_cli(config, "clients", "set", *argv, "--json")) == 2
+    out, err = capsys.readouterr()
+    payload = json.loads(out)
+    assert set(payload) == {"ok", "error", "message"}
+    assert payload["ok"] is False
+    assert payload["error"] == error
+    assert isinstance(payload["message"], str) and payload["message"]
+    assert payload["message"] in err
+    assert not permissions.path_for(config.state_dir).exists()
+
+
+def test_clients_set_invalid_value_without_json_reports_to_stderr(config, capsys):
+    assert main(_cli(config, "clients", "set", "claude", "write", "invalid")) == 2
+    out, err = capsys.readouterr()
+    assert out == ""
+    assert "'invalid'" in err and "'on'" in err and "'off'" in err
+    assert not permissions.path_for(config.state_dir).exists()
 
 
 def test_the_legacy_clients_json_is_unchanged(config, home, capsys):

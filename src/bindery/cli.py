@@ -584,6 +584,13 @@ def cmd_clients_list(args: argparse.Namespace) -> int:
 def cmd_clients_set(args: argparse.Namespace) -> int:
     from . import permissions
 
+    if args.value not in ("on", "off"):
+        message = f"invalid permission value: {args.value!r} (expected 'on' or 'off')"
+        if getattr(args, "json", False):
+            return _json_error("invalid_input", message, 2)
+        print(f"bindery: {message}", file=sys.stderr)
+        return 2
+
     config = _config_from(args)
     value = args.value == "on"
     try:
@@ -1810,7 +1817,7 @@ def build_parser() -> argparse.ArgumentParser:
     _add_common(p_clients_set, suppress_defaults=True)
     p_clients_set.add_argument("target", help="A client id, or 'other' for the その他のAI group.")
     p_clients_set.add_argument("permission", help="search, read, write, learn, review, links, reindex, or status.")
-    p_clients_set.add_argument("value", choices=("on", "off"))
+    p_clients_set.add_argument("value", metavar="{on,off}")
     p_clients_set.add_argument("--json", action="store_true")
     p_clients_set.set_defaults(func=cmd_clients)
     p_clients.set_defaults(func=cmd_clients)
