@@ -710,9 +710,17 @@ bindery hook <client> [...]     # エージェントの Stop フック用。残�
   YAML（Continue、goose）、独自形式（Crush）、UI のみのクライアント、公式に確認できなかったものは
   `manual` とし、`bindery install <id>` で汎用の `mcpServers` JSON と手順を表示するだけで、推測した
   場所には書きません（`--write` で指定すると終了コード 2）。
+- コメントや末尾カンマを含む JSON（JSONC。Zed の `settings.json`、Kilo Code の `kilo.jsonc`）にも書き込めます。
+  厳密な JSON として読めるファイルは従来どおり読み込んで書き戻し、読めないファイルだけを
+  `bindery/jsonc.py` でその場編集します。文書を解析して位置だけを求め、`bindery` の項目（無ければ
+  コンテナごと）を差し込むので、編集範囲の外のバイト列とコメントは残ります。書き換え結果は、
+  独自の解析と「コメントと末尾カンマを除いて `json.loads`」の両方で読み直し、元の文書に
+  `bindery` の項目だけを加えたものと一致しなければ書きません。構文が壊れたファイルは従来どおり
+  `ConfigWriteError` で無変更です。登録済みの項目の読み取り（再インストール時の索引境界の継承、
+  Vault の自動検出）も JSONC を受け付けます。
 - Vault の自動検出（`--vault` なしのコマンド）が読むのは、従来の5クライアントの設定だけです。
-  Zed の `settings.json` のようにコメント付き JSON が普通のファイルを読めないとき、
-  索引コマンドが止まらないようにするためです。
+  導入当初はコメント付き JSON を読めず索引コマンドが止まるおそれがあったための制限で、JSONC に
+  対応した後も、Bindery が以前から書いてきた5つ以外を Vault の出どころとして信頼しない方針は変えていません。
 - 呼び出し元の推定（`BINDERY_CLIENT` 未設定時）は、親プロセスをたどって既知のエージェントの
   実行ファイルを探します（POSIX のみ。Windows では `unknown` = 「その他のAI」）。
 - `permissions.json` の形は `{"version": 1, "groups": {"<id or other>": {"<key>": false}}}` です。

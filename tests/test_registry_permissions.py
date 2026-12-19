@@ -118,10 +118,21 @@ def test_an_unverified_client_is_printed_never_written(config, home, capsys):
     assert not any(p.is_file() for p in home.rglob("*"))
 
 
-def test_a_commented_settings_file_is_left_alone(config, home, capsys):
+def test_a_commented_settings_file_keeps_its_comments(config, home):
     path = home / ".config" / "zed" / "settings.json"
     path.parent.mkdir(parents=True)
-    original = '// Zed settings\n{\n  "theme": "One Dark"\n}\n'
+    original = '// Zed settings\n{\n  "theme": "One Dark", // dark\n}\n'
+    path.write_text(original, encoding="utf-8")
+    assert main(["install", "zed", "--write", "--vault", str(config.vault)]) == 0
+    written = path.read_text(encoding="utf-8")
+    assert written.startswith('// Zed settings\n{\n  "theme": "One Dark", // dark\n')
+    assert "context_servers" in written
+
+
+def test_a_broken_commented_settings_file_is_left_alone(config, home, capsys):
+    path = home / ".config" / "zed" / "settings.json"
+    path.parent.mkdir(parents=True)
+    original = '// Zed settings\n{\n  "theme": "One Dark" /* unterminated\n}\n'
     path.write_text(original, encoding="utf-8")
     assert main(["install", "zed", "--write", "--vault", str(config.vault)]) == 1
     assert path.read_text(encoding="utf-8") == original

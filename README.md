@@ -645,7 +645,8 @@ setting changes.
 [docs/agent-mcp-registry.md](docs/agent-mcp-registry.md): Claude Code and
 Desktop, Codex, Antigravity, Gemini CLI, Cursor, VS Code, Copilot CLI, Devin,
 Kiro, Junie, Qwen Code, Amp, Warp, Zed, and more. `bindery install <id> --write`
-writes that client's file in its own format; clients whose configuration Bindery
+writes that client's file in its own format - including JSON with comments, such
+as Zed's `settings.json`, whose comments and other settings are kept; clients whose configuration Bindery
 cannot write safely (YAML files, settings only in the app, or details that could
 not be confirmed) get the JSON to paste instead. Every registration sets
 `BINDERY_CLIENT=<id>` so the server knows who is calling.

@@ -56,7 +56,8 @@
 
 この表は `src/bindery/clients_registry.py` に取り込みました。設定ファイルの場所と形式を公式で確認できたものは
 `bindery install <id> --write` で書き込み、YAML・独自形式・UI のみ・未確認のものは汎用 JSON を表示するだけにしています
-（推測した場所には書きません）。詳しくは [cross-platform-daemon-design.md §13.6](cross-platform-daemon-design.md) を参照してください。
+（推測した場所には書きません）。Zed の `settings.json` や Kilo Code の `kilo.jsonc` のようなコメント・末尾カンマ付きの JSON（JSONC）は、
+コメントと書式を残したまま `bindery` の項目だけを書き換えます（`src/bindery/jsonc.py`）。詳しくは [cross-platform-daemon-design.md §13.6](cross-platform-daemon-design.md) を参照してください。
 以下は取り込み前の差分の記録です。
 
 ### Bindery の現行実装との差分（参考）
@@ -325,7 +326,7 @@
 
 ### Zed — `zed`
 - 場所 [C]: macOS/Linux は `~/.config/zed/settings.json`（`$XDG_CONFIG_HOME` に従う）、Windows は `%APPDATA%\Zed\settings.json`。プロジェクトの `.zed/settings.json` は存在しますが、そこに `context_servers` を書けるかは [未確認]。
-- 形式 [C]: D（コメント付き JSON）。
+- 形式 [C]: D（コメント付き JSON）。Bindery はコメントと他の設定を残したまま `context_servers.bindery` だけを書き換えます。
   ```json
   {"context_servers":{"local-mcp-server":{"command":"some-command","args":["arg-1"],"env":{}}}}
   ```

@@ -112,7 +112,7 @@ REGISTRY: tuple[Client, ...] = (
            _p(darwin="{XDG_CONFIG}/zed/settings.json", linux="{XDG_CONFIG}/zed/settings.json",
               win32="{APPDATA}/Zed/settings.json"),
            None, (), ("@parent",),
-           note="Zed's settings.json usually has comments; Bindery leaves such a file untouched and says so."),
+           note="Zed's settings.json usually has comments; Bindery edits it in place and keeps them."),
     Client("factory-droid", "Factory Droid", MAJOR, "mcpServers", _p(all="~/.factory/mcp.json"),
            ".factory/mcp.json", ("droid",), ("~/.factory",)),
     Client("auggie", "Augment Code (Auggie CLI)", MAJOR, "mcpServers", _p(all="~/.augment/settings.json"),

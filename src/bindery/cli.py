@@ -20,7 +20,7 @@ import tomllib
 import shlex
 from pathlib import Path
 
-from . import __version__
+from . import __version__, jsonc
 from .config import Config, _clean_prefixes
 from .episodes import set_baseline
 from .indexer import index_path, reindex
@@ -439,7 +439,7 @@ def _registered_entry(spec: dict) -> dict | None:
     if spec["format"] == "toml":
         entry = tomllib.loads(raw).get("mcp_servers", {}).get("bindery")
     else:
-        entry = _normalize_entry(spec["format"], json.loads(raw).get(_container(spec), {}).get("bindery"))
+        entry = _normalize_entry(spec["format"], jsonc.loads(raw).get(_container(spec), {}).get("bindery"))
     if entry is not None and not isinstance(entry, dict):
         raise ValueError("Invalid Bindery registration")
     return entry
@@ -1190,6 +1190,13 @@ def _write_json(spec: dict, inherit: set[str]) -> tuple[str, dict]:
     under the client's server map, and writes the whole document back
     unchanged otherwise, after taking a backup. The same care applies to
     VS Code's and Cursor's files, which hold other people's servers.
+
+    Files with comments or trailing commas (Zed's settings.json, Kilo Code's
+    kilo.jsonc) cannot take that round trip without losing the comments, so
+    they are edited in place instead: only the ``bindery`` entry - or the
+    insertion that creates it - changes, and the result is checked before it
+    is written (see :mod:`bindery.jsonc`). Strict JSON keeps the round trip
+    it has always had.
     """
     path: Path = spec["path"]
     replaced = False
@@ -1197,24 +1204,38 @@ def _write_json(spec: dict, inherit: set[str]) -> tuple[str, dict]:
 
     def transform(raw: str) -> str:
         nonlocal replaced, applied
-        existing: dict = {}
+        existing: object = {}
+        strict = True
         if raw.strip():
             try:
                 existing = json.loads(raw)
-            except ValueError as exc:
-                raise ConfigWriteError(f"{path} is not valid JSON - left untouched.") from exc
+            except ValueError:
+                strict = False
+                try:
+                    existing = jsonc.loads(raw, empty={})
+                except ValueError as exc:
+                    raise ConfigWriteError(
+                        f"{path} is not valid JSON (or JSON with comments) - left untouched."
+                    ) from exc
             if not isinstance(existing, dict):
                 raise ConfigWriteError(f"{path} is not a JSON object - left untouched.")
-        servers = existing.setdefault(_container(spec), {})
+        container = _container(spec)
+        servers = existing.get(container, {})
         if not isinstance(servers, dict):
             raise ConfigWriteError(
-                f"{path} has a non-object {_container(spec)!r} - left untouched."
+                f"{path} has a non-object {container!r} - left untouched."
             )
         replaced = "bindery" in servers
         applied = _inherit_index_boundaries(
             spec, _normalize_entry(spec["format"], servers.get("bindery")), inherit)
-        servers["bindery"] = _entry_for(applied)
-        return json.dumps(existing, ensure_ascii=False, indent=2) + "\n"
+        entry = _entry_for(applied)
+        if strict:
+            existing.setdefault(container, servers)["bindery"] = entry
+            return json.dumps(existing, ensure_ascii=False, indent=2) + "\n"
+        try:
+            return jsonc.set_member(raw, [container, "bindery"], entry)
+        except ValueError as exc:
+            raise ConfigWriteError(f"{path} could not be edited safely ({exc}) - left untouched.") from exc
 
     atomic_config_update(
         path,
