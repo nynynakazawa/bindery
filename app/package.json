@@ -5,6 +5,9 @@
   "private": true,
   "description": "Desktop dashboard for Bindery, the shared memory for coding agents.",
   "license": "Apache-2.0",
+  "author": "Bindery contributors <nynynakazawa@gmail.com>",
+  "homepage": "https://github.com/nynynakazawa/bindery",
+  "desktopName": "io.github.nynynakazawa.bindery.desktop",
   "main": "dist-electron/main.js",
   "scripts": {
     "dev": "vite",
@@ -79,7 +82,8 @@
       ],
       "icon": "build-assets/icon.png",
       "category": "Development",
-      "maintainer": "Bindery contributors <nynynakazawa@gmail.com>"
+      "maintainer": "Bindery contributors <nynynakazawa@gmail.com>",
+      "syncDesktopName": true
     }
   },
   "dependencies": {
