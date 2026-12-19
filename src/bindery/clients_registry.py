@@ -27,7 +27,13 @@ from pathlib import Path
 #:   context_servers  {"context_servers": {...}}  (Zed)
 #:   opencode         {"mcp": {"bindery": {"type": "local", "command": [...], "environment": {...}}}}
 #:   toml             [mcp_servers.bindery] (Codex, Grok Build)
-FORMATS = ("mcpServers", "servers", "copilot", "amp", "context_servers", "opencode", "toml", "manual")
+#:   servers-notype   {"servers": {"bindery": {command, args, env}}}  (Copilot for JetBrains)
+#:   jan              mcpServers plus "active": true  (Jan)
+#:   5ire             mcpServers plus "key": "bindery" and "isActive": true  (5ire)
+#:   grok-community   {"mcp": {"servers": [{"id": "bindery", "transport": "stdio", ...}]}}  (grok-dev)
+#:   vibe-toml        [[mcp_servers]] with name = "bindery" (Mistral Vibe)
+FORMATS = ("mcpServers", "servers", "copilot", "amp", "context_servers", "opencode", "toml",
+           "servers-notype", "jan", "5ire", "grok-community", "vibe-toml", "manual")
 
 MAJOR, OTHER = "major", "other"
 
@@ -49,6 +55,11 @@ class Client:
     markers: tuple[str, ...] = ()
     verified: bool = True
     note: str = ""
+    #: Other file names, in the same directory as the user (or project) file,
+    #: that the client also reads. The first one that already exists is
+    #: edited instead, the way the client's own ``mcp add`` does; when none
+    #: exists the primary file is created.
+    siblings: tuple[str, ...] = ()
     #: The five clients supported before the registry; vault discovery only
     #: trusts these, because their files are plain JSON/TOML Bindery wrote.
     core: bool = False
@@ -65,7 +76,9 @@ _CODE_USER = _p(darwin="~/Library/Application Support/Code/User/mcp.json",
 REGISTRY: tuple[Client, ...] = (
     # ------------------------------------------------------------ core
     Client("claude", "Claude Code (app, CLI, and VS Code extension)", MAJOR, "mcpServers",
-           _p(all="~/.claude.json"), ".mcp.json", ("claude",), ("~/.claude",), core=True),
+           _p(all="{ENV:CLAUDE_CONFIG_DIR|~}/.claude.json"), ".mcp.json", ("claude",),
+           ("{ENV:CLAUDE_CONFIG_DIR|~/.claude}",), core=True,
+           note="CLAUDE_CONFIG_DIR moves .claude.json into that directory."),
     Client("antigravity", "Antigravity CLI", MAJOR, "mcpServers",
            _p(all="~/.gemini/config/mcp_config.json"), ".agents/mcp_config.json", ("agy",),
            ("~/.gemini/antigravity-cli",), core=True),
@@ -73,8 +86,7 @@ REGISTRY: tuple[Client, ...] = (
            _p(all="~/.codex/config.toml"), None, ("codex",), ("~/.codex",),
            note="Also covers the ChatGPT desktop app, which shares this file.", core=True),
     Client("vscode", "VS Code (Copilot agent mode)", MAJOR, "servers", _CODE_USER, None, (),
-           ("@parent",), core=True,
-           note="The default-profile path is the widely used one; the docs only name the profiles folder."),
+           ("@parent",), core=True),
     Client("cursor", "Cursor", MAJOR, "mcpServers", _p(all="~/.cursor/mcp.json"), None, (),
            ("~/.cursor",), core=True),
     # ------------------------------------------------------------ major
@@ -121,23 +133,30 @@ REGISTRY: tuple[Client, ...] = (
            ("~/.lmstudio",)),
     Client("kilo-code", "Kilo Code", MAJOR, "opencode",
            _p(darwin="{XDG_CONFIG}/kilo/kilo.jsonc", linux="{XDG_CONFIG}/kilo/kilo.jsonc"), "kilo.jsonc",
-           ("kilo",), ("{XDG_CONFIG}/kilo",)),
-    Client("cline", "Cline (CLI)", MAJOR, "mcpServers",
+           ("kilo",), ("{XDG_CONFIG}/kilo",), siblings=("kilo.jsonc", "kilo.json", "config.json")),
+    Client("cline", "Cline (CLI and VS Code extension)", MAJOR, "mcpServers",
            _p(all="{ENV:CLINE_DIR|~/.cline}/data/settings/cline_mcp_settings.json"), None, ("cline",),
            ("{ENV:CLINE_DIR|~/.cline}",),
-           note="This is the CLI's file. The VS Code extension's location is not documented; add it there by hand."),
+           note="The CLI and the VS Code extension share this file. CLINE_MCP_SETTINGS_PATH or "
+                "CLINE_DATA_DIR override it; Bindery follows CLINE_DIR only."),
     Client("continue", "Continue", MAJOR, "manual", {}, None, (), ("~/.continue",),
            note="Configured in YAML (~/.continue/config.yaml, a list under mcpServers); add the entry by hand."),
     Client("goose", "goose", MAJOR, "manual", {}, None, ("goose",), (),
            note="Configured in YAML (extensions: in config.yaml) or with `goose configure`."),
-    Client("opencode", "OpenCode", MAJOR, "manual", {}, None, ("opencode",), (), verified=False,
-           note="Config file location is unverified; use `opencode mcp add --global bindery -- <command>`."),
+    Client("opencode", "OpenCode", MAJOR, "opencode", _p(all="{XDG_CONFIG}/opencode/opencode.jsonc"),
+           "opencode.json", ("opencode",), ("{XDG_CONFIG}/opencode",),
+           siblings=("opencode.json", "opencode.jsonc"),
+           note="An existing opencode.json is edited instead of creating opencode.jsonc, as `opencode mcp add` does."),
     Client("visual-studio", "Visual Studio 2022/2026", MAJOR, "manual", {}, None, (), (), verified=False,
            note="%USERPROFILE%\\.mcp.json uses the VS Code \"servers\" schema; the stdio form is unverified."),
     Client("jetbrains-ai-assistant", "JetBrains AI Assistant", MAJOR, "manual", {}, None, (), (),
            note="Settings | Tools | AI Assistant | Model Context Protocol: paste the JSON."),
-    Client("trae", "Trae", MAJOR, "manual", {}, None, (), (), verified=False,
-           note="Official documentation could not be read; paste the JSON in Trae's MCP settings."),
+    Client("trae", "Trae", MAJOR, "mcpServers",
+           _p(darwin="~/Library/Application Support/Trae/User/mcp.json", linux="{XDG_CONFIG}/Trae/User/mcp.json",
+              win32="{APPDATA}/Trae/User/mcp.json"),
+           ".trae/mcp.json", (), ("@parent",),
+           note="Trae's agent reads \"mcpServers\"; the inherited VS Code layer reads \"servers\" in the same "
+                "file. Bindery writes mcpServers and keeps servers."),
     # ------------------------------------------------------------ other ("その他のAI")
     Client("kimi-code", "Kimi Code CLI", OTHER, "mcpServers",
            _p(all="{ENV:KIMI_CODE_HOME|~/.kimi-code}/mcp.json"), ".kimi-code/mcp.json", ("kimi",),
@@ -148,6 +167,8 @@ REGISTRY: tuple[Client, ...] = (
            (), ("~/.bob",)),
     Client("tabnine", "Tabnine CLI", OTHER, "mcpServers", _p(all="~/.tabnine/agent/settings.json"),
            ".tabnine/agent/settings.json", ("tabnine",), ("~/.tabnine/agent",)),
+    Client("tabnine-ide", "Tabnine (IDE agent)", OTHER, "mcpServers", _p(all="~/.tabnine/mcp_servers.json"),
+           ".tabnine/mcp_servers.json", (), ("~/.tabnine",)),
     Client("anythingllm", "AnythingLLM Desktop", OTHER, "mcpServers",
            _p(darwin="~/Library/Application Support/anythingllm-desktop/storage/plugins/anythingllm_mcp_servers.json",
               linux="{XDG_CONFIG}/anythingllm-desktop/storage/plugins/anythingllm_mcp_servers.json",
@@ -157,24 +178,47 @@ REGISTRY: tuple[Client, ...] = (
            note="crushrc line: mcp add bindery --command <command> --args ... --env BINDERY_CLIENT crush"),
     Client("mcphost", "MCPHost (Ollama host)", OTHER, "manual", {}, None, ("mcphost",), (),
            note="Archived project; ~/.mcphost.json accepts the mcpServers JSON."),
-    Client("jan", "Jan", OTHER, "manual", {}, None, (), (), verified=False,
-           note="mcp_config.json in Jan's data folder; the folder differs by OS and is unverified."),
-    Client("boltai", "BoltAI", OTHER, "manual", {}, None, (), (), verified=False,
-           note="~/.boltai/mcp.json; the top-level key is unverified. BoltAI can import from Claude Desktop."),
-    Client("raycast", "Raycast AI", OTHER, "manual", {}, None, (), (), note="Use 'Import MCP Servers' with the JSON."),
-    Client("cherry-studio", "Cherry Studio", OTHER, "manual", {}, None, (), (), note="Settings > MCP > import JSON."),
-    Client("5ire", "5ire", OTHER, "manual", {}, None, (), (), note="Tools > New."),
-    Client("msty", "Msty Studio", OTHER, "manual", {}, None, (), (), note="Toolbox > Add New Tool > JSON."),
-    Client("mistral-vibe", "Mistral Vibe CLI", OTHER, "manual", {}, None, ("vibe",), (), verified=False,
-           note="Use `vibe mcp add`; the config path is unverified."),
-    Client("copilot-jetbrains", "GitHub Copilot for JetBrains / Xcode / Eclipse", OTHER, "manual", {}, None, (), (),
+    Client("jan", "Jan", OTHER, "jan",
+           _p(darwin="~/Library/Application Support/Jan/data/mcp_config.json",
+              linux="~/.local/share/Jan/data/mcp_config.json", win32="{APPDATA}/Jan/data/mcp_config.json"),
+           None, (), ("@parent",), note="Restart Jan after registering."),
+    Client("boltai", "BoltAI", OTHER, "mcpServers", _p(darwin="~/.boltai/mcp.json"), None, (), ("~/.boltai",),
+           note="macOS only."),
+    Client("raycast", "Raycast AI", OTHER, "manual", {}, None, (), (),
+           note="No config file; use 'Import MCP Servers' with the JSON."),
+    Client("cherry-studio", "Cherry Studio", OTHER, "manual", {}, None, (), (),
+           note="Servers live in its database; Settings > MCP > Import from JSON (mcpServers schema)."),
+    Client("5ire", "5ire", OTHER, "5ire",
+           _p(darwin="~/Library/Application Support/5ire/mcp.json", linux="{XDG_CONFIG}/5ire/mcp.json",
+              win32="{APPDATA}/5ire/mcp.json"),
+           None, (), ("@parent",), note="Restart 5ire after registering."),
+    Client("msty", "Msty Studio", OTHER, "manual", {}, None, (), (),
+           note="Servers live in its database; Toolbox > Add New Tool > JSON."),
+    Client("mistral-vibe", "Mistral Vibe CLI", OTHER, "vibe-toml", _p(all="{ENV:VIBE_HOME|~/.vibe}/config.toml"),
+           ".vibe/config.toml", ("vibe",), ("{ENV:VIBE_HOME|~/.vibe}",)),
+    Client("grok-cli", "Grok CLI (community, grok-dev)", OTHER, "grok-community",
+           _p(all="~/.grok/user-settings.json"), None, (), ("~/.grok/user-settings.json",),
+           note="Detected by its settings file: the official Grok Build installs an executable of the same name."),
+    Client("copilot-jetbrains", "GitHub Copilot for JetBrains", OTHER, "servers-notype",
+           _p(darwin="~/.config/github-copilot/intellij/mcp.json", linux="~/.config/github-copilot/intellij/mcp.json",
+              win32="{ENV:LOCALAPPDATA|~/AppData/Local}/github-copilot/intellij/mcp.json"),
+           None, (), ("@parent",)),
+    Client("copilot-xcode-eclipse", "GitHub Copilot for Xcode / Eclipse", OTHER, "manual", {}, None, (), (),
            verified=False, note="Open mcp.json from the plugin; use the \"servers\" schema without \"type\"."),
-    Client("pearai", "PearAI", OTHER, "manual", {}, None, (), (), verified=False,
-           note="No official MCP documentation found."),
-    Client("muse", "Muse (Meta Muse Code)", OTHER, "manual", {}, None, ("muse",), (), verified=False,
-           note="Official documentation could not be read."),
-    Client("pi", "Pi coding agent", OTHER, "manual", {}, None, (), (), verified=False,
-           note="~/.pi/agent/mcp.json is reported by third parties only."),
+    Client("pearai", "PearAI", OTHER, "mcpServers",
+           _p(darwin="~/Library/Application Support/PearAI/User/globalStorage/pearai.pearai-roo-cline/settings/"
+                     "pearai_agent_mcp_settings.json",
+              linux="{XDG_CONFIG}/PearAI/User/globalStorage/pearai.pearai-roo-cline/settings/"
+                    "pearai_agent_mcp_settings.json",
+              win32="{APPDATA}/PearAI/User/globalStorage/pearai.pearai-roo-cline/settings/"
+                    "pearai_agent_mcp_settings.json"),
+           None, (), ("@parent",),
+           note="Confirmed from source; not install-tested (there is no macOS build to test)."),
+    Client("muse", "Muse (Meta Muse Code)", OTHER, "mcpServers",
+           _p(darwin="{XDG_CONFIG}/muse/settings.json", linux="{XDG_CONFIG}/muse/settings.json"), ".mcp.json",
+           ("muse",), ("{XDG_CONFIG}/muse",)),
+    Client("pi", "Pi coding agent", OTHER, "mcpServers", _p(all="~/.pi/agent/mcp.json"), ".pi/mcp.json",
+           ("pi",), ("~/.pi/agent",), note="Pi reads the project file only in trusted projects."),
 )
 
 BY_ID: dict[str, Client] = {client.id: client for client in REGISTRY}
@@ -221,7 +265,19 @@ def expand(template: str) -> Path:
 
 def user_path(client: Client) -> Path | None:
     template = client.paths.get(_platform_key()) or client.paths.get("*")
-    return expand(template) if template else None
+    return _prefer_existing(client, expand(template)) if template else None
+
+
+def project_file(client: Client, cwd: Path) -> Path | None:
+    return _prefer_existing(client, cwd / client.project_path) if client.project_path else None
+
+
+def _prefer_existing(client: Client, primary: Path) -> Path:
+    for name in client.siblings:
+        candidate = primary.with_name(name)
+        if candidate.is_file():
+            return candidate
+    return primary
 
 
 def writable(client: Client) -> bool:

@@ -28,6 +28,15 @@ def no_real_sessions(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def no_client_location_overrides(monkeypatch):
+    # These move client config files out of the test's fake home. The suite
+    # may itself run inside such an agent (CLAUDE_CONFIG_DIR is set for a
+    # second Claude account), which would point installs at the real files.
+    for name in ("CLAUDE_CONFIG_DIR", "VIBE_HOME", "CLINE_DIR", "KIMI_CODE_HOME", "LOCALAPPDATA"):
+        monkeypatch.delenv(name, raising=False)
+
+
+@pytest.fixture(autouse=True)
 def use_file_key_store(monkeypatch):
     # Test keys belong in temporary state directories, including in daemon
     # subprocesses that inherit this environment.

@@ -411,11 +411,43 @@ _JSON_CONTAINERS = {
     "amp": "amp.mcpServers",
     "context_servers": "context_servers",
     "opencode": "mcp",
+    "servers-notype": "servers",
+    "jan": "mcpServers",
+    "5ire": "mcpServers",
 }
+
+#: grok-dev keeps servers in a list, each naming itself with "id".
+_GROK_PATH = ["mcp", "servers"]
 
 
 def _container(spec: dict) -> str:
     return _JSON_CONTAINERS[spec["format"]]
+
+
+def _find_json_entry(fmt: str, document: dict) -> object:
+    """The raw ``bindery`` entry in a parsed JSON config, or None.
+
+    Raises ValueError when the place the entry belongs has the wrong shape,
+    so callers leave such a file alone instead of guessing.
+    """
+    if fmt == "grok-community":
+        mcp = document.get("mcp", {})
+        servers = mcp.get("servers", []) if isinstance(mcp, dict) else None
+        if not isinstance(servers, list):
+            raise ValueError("a non-list 'mcp.servers'")
+        return next((item for item in servers if isinstance(item, dict) and item.get("id") == "bindery"), None)
+    container = _JSON_CONTAINERS[fmt]
+    servers = document.get(container, {})
+    if not isinstance(servers, dict):
+        raise ValueError(f"a non-object {container!r}")
+    return servers.get("bindery")
+
+
+def _find_vibe_entry(document: dict) -> object:
+    servers = document.get("mcp_servers", [])
+    if not isinstance(servers, list):
+        raise ValueError("'mcp_servers' is not an array of tables")
+    return next((item for item in servers if isinstance(item, dict) and item.get("name") == "bindery"), None)
 
 
 def _normalize_entry(fmt: str, entry: object) -> object:
@@ -438,8 +470,13 @@ def _registered_entry(spec: dict) -> dict | None:
         return None
     if spec["format"] == "toml":
         entry = tomllib.loads(raw).get("mcp_servers", {}).get("bindery")
+    elif spec["format"] == "vibe-toml":
+        entry = _find_vibe_entry(tomllib.loads(raw))
     else:
-        entry = _normalize_entry(spec["format"], jsonc.loads(raw).get(_container(spec), {}).get("bindery"))
+        document = jsonc.loads(raw)
+        if not isinstance(document, dict):
+            raise ValueError("Invalid client configuration")
+        entry = _normalize_entry(spec["format"], _find_json_entry(spec["format"], document))
     if entry is not None and not isinstance(entry, dict):
         raise ValueError("Invalid Bindery registration")
     return entry
@@ -1023,7 +1060,7 @@ def _client_targets(config: Config, scope: str = "user", pinned_project: str | N
         if fmt == "manual":
             path = None
         elif scope == "project" and client.project_path:
-            path, target_scope = Path.cwd() / client.project_path, "project"
+            path, target_scope = clients_registry.project_file(client, Path.cwd()), "project"
         else:
             path = clients_registry.user_path(client)
         if path is None:
@@ -1147,6 +1184,14 @@ def _entry_for(spec: dict) -> dict:
     if fmt == "opencode":
         return {"type": "local", "command": [spec["command"], *spec["args"]],
                 "environment": spec["env"], "enabled": True}
+    if fmt == "jan":
+        # Jan writes "active": false for servers it has not been told to start.
+        return {**entry, "active": True}
+    if fmt == "5ire":
+        # 5ire identifies servers by "key" and only starts active ones.
+        return {"key": "bindery", **entry, "isActive": True}
+    if fmt == "grok-community":
+        return {"id": "bindery", "label": "Bindery", "enabled": True, "transport": "stdio", **entry}
     return entry
 
 
@@ -1157,6 +1202,8 @@ def _render_json(spec: dict) -> str:
         note = f"\n# {spec['note']}" if spec.get("note") else ""
         unverified = "" if spec.get("verified", True) else "\n# Registration details for this client are unverified."
         return json.dumps(generic, ensure_ascii=False, indent=2) + note + unverified
+    if spec["format"] == "grok-community":
+        return json.dumps({"mcp": {"servers": [_entry_for(spec)]}}, ensure_ascii=False, indent=2)
     return json.dumps({_container(spec): {"bindery": _entry_for(spec)}}, ensure_ascii=False, indent=2)
 
 
@@ -1219,20 +1266,21 @@ def _write_json(spec: dict, inherit: set[str]) -> tuple[str, dict]:
                     ) from exc
             if not isinstance(existing, dict):
                 raise ConfigWriteError(f"{path} is not a JSON object - left untouched.")
-        container = _container(spec)
-        servers = existing.get(container, {})
-        if not isinstance(servers, dict):
-            raise ConfigWriteError(
-                f"{path} has a non-object {container!r} - left untouched."
-            )
-        replaced = "bindery" in servers
-        applied = _inherit_index_boundaries(
-            spec, _normalize_entry(spec["format"], servers.get("bindery")), inherit)
-        entry = _entry_for(applied)
-        if strict:
-            existing.setdefault(container, servers)["bindery"] = entry
-            return json.dumps(existing, ensure_ascii=False, indent=2) + "\n"
+        fmt = spec["format"]
         try:
+            current = _find_json_entry(fmt, existing)
+        except ValueError as exc:
+            raise ConfigWriteError(f"{path} has {exc} - left untouched.") from exc
+        replaced = current is not None
+        applied = _inherit_index_boundaries(spec, _normalize_entry(fmt, current), inherit)
+        entry = _entry_for(applied)
+        try:
+            if fmt == "grok-community":
+                return _put_grok_entry(raw, existing, strict, entry)
+            container = _container(spec)
+            if strict:
+                existing.setdefault(container, {})["bindery"] = entry
+                return json.dumps(existing, ensure_ascii=False, indent=2) + "\n"
             return jsonc.set_member(raw, [container, "bindery"], entry)
         except ValueError as exc:
             raise ConfigWriteError(f"{path} could not be edited safely ({exc}) - left untouched.") from exc
@@ -1246,6 +1294,29 @@ def _write_json(spec: dict, inherit: set[str]) -> tuple[str, dict]:
     return f"{verb} {path} ({spec['scope']} scope)", applied
 
 
+def _put_grok_entry(raw: str, existing: dict, strict: bool, entry: dict) -> str:
+    """Replace the list item whose id is ``bindery``, or append one; keep every other server."""
+    mcp = existing.setdefault("mcp", {})
+    if not isinstance(mcp, dict):
+        raise ValueError("'mcp' is not an object")
+    servers = list(mcp.get("servers", []))
+    position = next((index for index, item in enumerate(servers)
+                     if isinstance(item, dict) and item.get("id") == "bindery"), None)
+    if strict:
+        if position is None:
+            servers.append(entry)
+        else:
+            servers[position] = entry
+        mcp["servers"] = servers
+        return json.dumps(existing, ensure_ascii=False, indent=2) + "\n"
+    if position is None:
+        return jsonc.append_item(raw, _GROK_PATH, entry)
+    # Replacing one item of a commented list rewrites that list (comments
+    # inside it are lost); everything outside it is kept byte for byte.
+    servers[position] = entry
+    return jsonc.set_member(raw, _GROK_PATH, servers)
+
+
 def _write_claude(spec: dict) -> str:
     return _write_json(spec, set())[0]
 
@@ -1257,11 +1328,19 @@ def _write_target(spec: dict, inherit: set[str]) -> tuple[str, dict]:
             f"{spec['label']} cannot be registered automatically"
             + (f": {spec['note']}" if spec.get("note") else "") + " - add the JSON above by hand."
         )
-    return _write_codex(spec, inherit) if spec["format"] == "toml" else _write_json(spec, inherit)
+    if spec["format"] == "toml":
+        return _write_codex(spec, inherit)
+    if spec["format"] == "vibe-toml":
+        return _write_vibe(spec, inherit)
+    return _write_json(spec, inherit)
 
 
 def _render_target(spec: dict) -> str:
-    return _render_codex(spec) if spec["format"] == "toml" else _render_json(spec)
+    if spec["format"] == "toml":
+        return _render_codex(spec)
+    if spec["format"] == "vibe-toml":
+        return _render_vibe(spec)
+    return _render_json(spec)
 
 
 #: A TOML table header, either ``[table]`` or ``[[array.of.tables]]``.
@@ -1325,6 +1404,115 @@ def _write_codex(spec: dict, inherit: set[str]) -> tuple[str, dict]:
         remainder = remainder.rstrip("\n")
         separator = "\n\n" if remainder else ""
         return remainder + separator + _render_codex(applied) + "\n"
+
+    atomic_config_update(path, transform, lock_dir=spec["lock_dir"])
+    return (f"updated {path}" if replaced else f"wrote {path}"), applied
+
+
+def _toml_string(value: str) -> str:
+    # TOML basic strings use the same escapes as JSON for the characters
+    # that can occur in paths and command arguments.
+    return json.dumps(str(value), ensure_ascii=False)
+
+
+def _render_vibe(spec: dict) -> str:
+    arg_list = ", ".join(_toml_string(a) for a in spec["args"])
+    lines = [
+        "[[mcp_servers]]",
+        'name = "bindery"',
+        'transport = "stdio"',
+        f"command = {_toml_string(spec['command'])}",
+        f"args = [{arg_list}]",
+        "",
+        "[mcp_servers.env]",
+    ]
+    lines += [f"{key} = {_toml_string(value)}" for key, value in spec["env"].items()]
+    return "\n".join(lines)
+
+
+def _toml_table_name(header: str) -> str:
+    return "".join(header.split()).replace('"', "").replace("'", "")
+
+
+def _drop_vibe_block(current: str) -> tuple[str, bool]:
+    """Remove the ``[[mcp_servers]]`` element named bindery, with its subtables.
+
+    In TOML a table such as ``[mcp_servers.env]`` belongs to the most recent
+    ``[[mcp_servers]]`` element, so an element runs from its header to the
+    next header that is neither a subtable of ``mcp_servers`` nor part of it.
+    Each element is parsed on its own to read its name; other servers, and
+    everything else in the file, are copied through as text.
+    """
+    preamble: list[str] = []
+    blocks: list[tuple[bool, list[str]]] = []  # (is an mcp_servers element, lines)
+    current_block: list[str] | None = None
+    in_element = False
+    for line in current.splitlines(keepends=True):
+        header = _TOML_HEADER.match(line)
+        if header:
+            name = _toml_table_name(header.group(1))
+            starts_element = line.lstrip().startswith("[[") and name == "mcp_servers"
+            continues_element = in_element and name.startswith("mcp_servers.")
+            if starts_element or not continues_element:
+                in_element = starts_element
+                current_block = []
+                blocks.append((starts_element, current_block))
+        (preamble if current_block is None else current_block).append(line)
+    found = False
+    kept = list(preamble)
+    for is_element, lines in blocks:
+        if is_element:
+            try:
+                element = tomllib.loads("".join(lines)).get("mcp_servers", [{}])[0]
+            except ValueError:
+                element = {}
+            if element.get("name") == "bindery":
+                found = True
+                continue
+        kept.extend(lines)
+    return "".join(kept), found
+
+
+def _write_vibe(spec: dict, inherit: set[str]) -> tuple[str, dict]:
+    """Replace Bindery's element of ``[[mcp_servers]]`` in Mistral Vibe's config.toml.
+
+    Same approach as :func:`_write_codex`: text is split on table headers so
+    the user's comments and quoting survive, and only our own element - found
+    by ``name = "bindery"`` - is replaced. The input and the result must both
+    parse, and the result must hold exactly one bindery server, or the file
+    is left untouched.
+    """
+    path: Path = spec["path"]
+    replaced = False
+    applied = spec
+
+    def transform(current: str) -> str:
+        nonlocal replaced, applied
+        try:
+            before = tomllib.loads(current)
+            existing = _find_vibe_entry(before)
+        except ValueError as exc:
+            raise ConfigWriteError(f"{path} is not a Vibe config Bindery can edit ({exc}) - left untouched.") from exc
+        remainder, replaced = _drop_vibe_block(current)
+        if existing is not None and not replaced:
+            raise ConfigWriteError(f"{path} defines bindery in a form Bindery cannot edit safely - left untouched.")
+        applied = _inherit_index_boundaries(spec, existing, inherit) if replaced else spec
+        remainder = remainder.rstrip("\n")
+        separator = "\n\n" if remainder else ""
+        updated = remainder + separator + _render_vibe(applied) + "\n"
+        try:
+            after = tomllib.loads(updated)
+            servers = after.get("mcp_servers", [])
+            named = [item for item in servers if isinstance(item, dict) and item.get("name") == "bindery"]
+            others_before = [item for item in before.get("mcp_servers", []) if item is not existing]
+            others_after = [item for item in servers if item.get("name") != "bindery"]
+        except (ValueError, AttributeError, TypeError) as exc:
+            raise ConfigWriteError(f"{path} could not be edited safely ({exc}) - left untouched.") from exc
+        rest_before = {key: value for key, value in before.items() if key != "mcp_servers"}
+        rest_after = {key: value for key, value in after.items() if key != "mcp_servers"}
+        if len(named) != 1 or others_before != others_after or rest_before != rest_after:
+            raise ConfigWriteError(f"{path} could not be edited safely - left untouched.")
+        return updated
 
     atomic_config_update(path, transform, lock_dir=spec["lock_dir"])
     return (f"updated {path}" if replaced else f"wrote {path}"), applied

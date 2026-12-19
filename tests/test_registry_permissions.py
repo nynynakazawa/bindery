@@ -112,7 +112,7 @@ def test_codex_accounts_identify_as_codex(config, home):
 
 
 def test_an_unverified_client_is_printed_never_written(config, home, capsys):
-    assert main(["install", "trae", "--write", "--vault", str(config.vault)]) == 2
+    assert main(["install", "visual-studio", "--write", "--vault", str(config.vault)]) == 2
     out = capsys.readouterr().out
     assert '"mcpServers"' in out and "unverified" in out
     assert not any(p.is_file() for p in home.rglob("*"))
