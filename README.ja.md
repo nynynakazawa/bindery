@@ -412,6 +412,12 @@ bindery install [claude|codex] [--write]
 bindery prompt [--write] [--global]
 bindery status --json             # Bindery.app 向けの JSON を1つ出す
 bindery clients --json            # クライアントと接続中のサーバー
+bindery clients list --json       # 対応クライアントすべてと、それぞれの権限
+bindery clients set codex write off --json   # クライアント（または other）ごとにツールを止める
+bindery notes list|show <path>|write <path> --json   # ノートの一覧・表示・書き込み（write は標準入力）
+bindery daemon [--json]           # 前景で動き続けて Vault を同期する
+bindery sync --now [--wait]       # 今すぐ同期（daemon が動いていれば依頼するだけ）
+bindery sync install --mode daemon --write   # タイマーの代わりにログイン時に daemon を起動
 bindery sync init --remote <URL>  # 暗号化リモートの確認だけをする
 bindery sync init --remote <URL> --write
 bindery sync                      # 1回だけ暗号化同期する
@@ -517,6 +523,90 @@ Windows のタスクは `%` を含むパスを展開してしまうため、そ�
 全端末の再ペアリングが必要です。古い Git オブジェクトは reflog、到達不能
 オブジェクト、バックアップに残り、旧鍵で読める場合があります。必要ならリモートで
 `git reflog expire --expire=now --all && git gc --prune=now` を実行し、バックアップは別に削除してください。
+
+## 同期 daemon
+
+`bindery daemon` は動いている間、1つの Vault を同期し続けます。5分おきのタイマーの代わりです。
+
+- Vault を監視し、編集が 2 秒止まったら同期します（エージェントが書き続けていても、最初の変更から最大 10 秒）。
+- 30〜60 秒ごとに `git ls-remote` でリモートの最新コミットだけを確かめ（ノートは転送しない）、変わっていれば同期します。
+- それとは別に 30 分ごとに必ず同期します。
+
+daemon は Vault ごとに1つで、2つ目は終了コード 3 で終わります。`--json` を付けると1行1件の JSON
+イベントを出し、標準入力が閉じたら止まります（Bindery.app はこの形で起動します）。
+`bindery sync status --json` の `daemon` で状態が分かります。
+
+ログイン時に起動して落ちたら再起動させるには、タイマーの代わりに登録します
+（同じ Vault のタイマーは外れます。逆も同じです）。
+
+```bash
+bindery sync install --mode daemon --write    # launchd / systemd user service / タスクスケジューラ
+```
+
+`bindery sync --now` は動いている daemon に同期を頼んですぐ戻ります（`--wait` で結果を待つ）。
+daemon がいなければその場で同期します。
+
+### エージェントの Stop フック
+
+任意です。エージェントの応答が終わるたびに、ファイル監視の待ち時間なしで同期します。
+[`templates/hooks/`](templates/hooks/) の断片を写してください。
+
+- Claude Code: `claude-code-settings.json` を `~/.claude/settings.json` にマージします。応答の終わりに `bindery hook claude` が走ります。
+- Codex: `codex-config.toml` の `notify = ["bindery", "hook", "codex"]` を `~/.codex/config.toml` に足します。`notify` は1つしか持てないので、既にある場合はそのプログラムから `bindery hook codex` を呼んでください。
+
+`bindery hook` はエージェントが付け足す引数を無視し、標準入力を読まず、常に終了コード 0 で終わります。
+同期の問題でエージェントの終了が止まることはありません。
+
+### リース（誰がノートを書いているか）
+
+エージェントが `memory_write` でノートを書くと、そのノートに 10 分のリースを取り、書き続けている間は延長します。
+ほかのエージェントは（同じ端末なら即座に、別の端末なら次の同期の後に）上書きせず、保持者と期限つきの
+`lease_held` を受け取ります。`memory_learn` はリースを取らないので、複数のエージェントが同じジャーナルに
+同時に記録できます。他者がリースを持っている間にノートを直接編集した場合（エディタや、Bindery を通さない
+ツール）、編集はディスクに残したまま、リースが終わるまで送りません。`sync status` の `lease_deferred_paths` に出ます。
+
+### 自動マージ
+
+2つの端末が同じノートを変更したとき、まず最後に合意した版を祖先にして3方向マージ（`git merge-file`）を試します。
+別々の箇所への変更は衝突コピーを作らずにまとまります。同じ箇所の変更は、これまでどおり両方の版を残します。
+
+残った衝突を、好きなコマンドにマージさせることもできます。`<state-dir>/settings.json`
+（既定は `~/.bindery/settings.json`）に argv の配列で書きます。`{base}` `{local}` `{remote}` `{output}` `{path}`
+が置き換わり、シェルは通しません。
+
+```json
+{"merge_command": ["python3", "/path/to/templates/merge/llm-merge.py",
+                   "{base}", "{local}", "{remote}", "{output}", "{path}", "--", "claude", "-p"],
+ "merge_timeout_seconds": 120}
+```
+
+[`templates/merge/llm-merge.py`](templates/merge/llm-merge.py) を使うと、任意の LLM の CLI
+（`claude -p`、`codex exec`、`gemini -p`、`ollama run <model>`）をマージ用のコマンドにできます。
+**両方の版の全文がそのコマンドに渡ります**。クラウドのモデルなら、そのサービスにも渡ります。
+結果は、衝突マーカーがない、front matter が壊れていない、空でも大きすぎもしない、秘密情報らしき文字列を
+新たに含まない、のすべてを満たすときだけ採用し、それ以外は両方の版を残して `merge_failures` に記録します。
+秘密情報らしき内容を含むノートは自動マージしません。コマンドが再ログインを求めた場合は `merge_auth_required`
+を表示し、設定が変わるか 1 時間経つまで呼びません。
+
+### クライアントと権限
+
+`bindery install` は [docs/agent-mcp-registry.md](docs/agent-mcp-registry.md) の MCP クライアントに対応しています
+（Claude Code と Desktop、Codex、Antigravity、Gemini CLI、Cursor、VS Code、Copilot CLI、Devin、Kiro、Junie、
+Qwen Code、Amp、Warp、Zed など）。`bindery install <id> --write` はそのクライアントの書式で設定ファイルに書きます。
+安全に書けないもの（YAML の設定、アプリ内でしか設定できないもの、登録方法を確認できなかったもの）は、
+貼り付ける JSON を表示します。登録には必ず `BINDERY_CLIENT=<id>` が入り、サーバーは呼び出し元を識別できます。
+
+ツール（`search read write learn review links reindex status`）はクライアントごとに止められます。
+主要なクライアント以外は「その他のAI」（`other`）の1組を共有し、名乗らない呼び出し元にもこれが効きます。
+
+```bash
+bindery clients list --json
+bindery clients set codex write off --json
+bindery clients set other learn off --json
+```
+
+止めたツールはサーバーが呼び出しのたびに拒否します。再起動なしで効き、ツール一覧からも外れます。
+設定は `<state-dir>/permissions.json` に保存し、同期しません。
 
 ## 設定
 

@@ -524,6 +524,11 @@ bindery clients list --json
 ```
 
 - `group` は `"major"` または `"other"`。`other` のクライアントは同じ `permissions` を共有します。
+- 追加の項目（フェーズ D 実装時に追加。読み飛ばしてよい）: 各クライアントの `registrable`
+  （`bindery install <id> --write` で設定ファイルに書けるか。`false` は手で貼る）と `verified`
+  （登録方法を公式情報で確認できたか）、トップレベルの `other.permissions`（「その他のAI」と、
+  `BINDERY_CLIENT` が未設定・未知のクライアントに効く1組）。
+- 引数なしの `bindery clients --json`（`connections` を含む旧ダッシュボード用の形）は変えません。
 
 ```text
 bindery clients set <id|other> <permission> on|off --json
@@ -562,7 +567,9 @@ bindery notes show <path> --json
 bindery notes write <path> --json      # 本文は標準入力（UTF-8）
 ```
 
-- 成功: `{"ok": true, "path": "<path>"}`、終了コード 0。
+- 成功: `{"ok": true, "path": "<path>", "sync": {...}}`、終了コード 0。`sync` は追加の項目で、
+  daemon に依頼したら `{"requested": true, "request_id"}`、その場で同期したら
+  `{"requested": false, "exit_code": <int>}`、同期が未設定なら `exit_code: null`。
 - リース中: 終了コード 3、`{"ok": false, "error": "lease_held", "lease": {"holder", "expires_at"}}`。
 - 書き込みはリースを取得してから Vault ロック下で atomic に行い、索引を更新し、daemon に
   同期を依頼します（`sync --now` と同じ経路）。
@@ -585,6 +592,20 @@ bindery sync --now [--wait] [--timeout N] [--json]     # 即時同期（daemon �
 | `merge_failed` | `path`, `reason` |
 | `auth_required` | `command`（`merge_command` の先頭要素） |
 | `stopping` | `reason` |
+| `merged` | `path`, `stage`（`command`。第二段で解決した） |
+| `warning` | `code`（`timer_installed` / `lease_deferred` / `sync_not_configured` / `watcher_polling` / `sync_crashed` / `merge_resolver_failed`）, `message`、`lease_deferred` は `paths` も |
+
+`merged` と `warning` はフェーズ B・C の実装で加えたイベントです。GUI は未知の `event` を
+無視してください（今後も増やすことがあります）。
+
+`sync --now --json` の出力は `sync --json` と同じ `{"exit_code", "status"}` に、daemon へ依頼した
+場合だけ `requested: true` と `request_id` を加えた形です。`--wait` がタイムアウトしたときは
+`{"ok": false, "error": "timeout", ...}` で終了コード 1 です。`--quiet` は何も出さず常に 0 で終わります
+（フック用、§5）。
+
+```text
+bindery hook <client> [...]     # エージェントの Stop フック用。残りの引数は無視し、常に 0 で終わる
+```
 
 ### 12.7 `sync status --json` に加える項目
 
@@ -599,4 +620,100 @@ bindery sync --now [--wait] [--timeout N] [--json]     # 即時同期（daemon �
 | `scheduler` | `string` | 既存の `installed` / `absent` に、3OS 以外の `unsupported` を追加（§2.1） |
 | `daemon` | `object` | §4.6（フェーズ B） |
 | `lease_deferred_paths` | `string[]` | §6.5（フェーズ C） |
-| `pending_merges` / `merge_failures` / `merge_auth_required` | | §7（フェーズ C） |
+| `pending_merges` | `{path, conflict_path, at}[]` | 第二段のマージ待ち（§7.2） |
+| `merge_failures` | `{path, reason, at}[]` | 両版を残したもの。新しい順に最大 50 件（§7.4） |
+| `merge_auth_required` | `{command, at}` または `null` | §7.4 |
+| `merged_paths` | `string[]` | 直近の同期で第一段が自動マージしたパス |
+| `scheduler_mode` | `"timer"` / `"daemon"` / `null` | 登録済みのジョブの種類（§4.5） |
+
+## 13. フェーズ B・C の実装メモ（設計からの変更と補足）
+
+実装時に決めたことと、上の節から変えたことをまとめます。外部契約に関わる変更は §12 にも反映しました。
+
+### 13.1 モジュール
+
+| モジュール | 内容 |
+| --- | --- |
+| `daemon.py` | §4 の daemon。デバウンス・受信確認・タイマー判定は I/O を持たないクラスに分け、偽の時計で試験する |
+| `leases.py` | §6 のリース表、取得・延長・解放・確認 |
+| `merge.py` | §7 の第一段（`git merge-file`）、第二段の実行、結果の検証、保留中のマージの解決 |
+| `clients_registry.py` | §8 のレジストリ（データのみ） |
+| `permissions.py` | §9 の権限、呼び出し元の識別 |
+| `notes.py` | §12.5 の `notes list/show/write` |
+
+### 13.2 daemon（§4）
+
+- OS に登録する daemon ジョブは timer と別の名前にしました（macOS `com.bindery.daemon.<key>`、
+  Linux `bindery-daemon-<key>.service`、Windows `Bindery\Daemon-<key>`、XML は
+  `<sync-root>/daemon-task.xml`）。片方を入れるともう片方を外し、`sync status` の
+  `scheduler_mode` でどちらが入っているか分かります。
+- 再起動の間隔は 60 秒です（launchd `ThrottleInterval`、systemd `RestartSec`、タスクの
+  `RestartOnFailure`）。GUI の daemon が先に動いていると OS 側の daemon は `already_running`
+  （終了コード 3）で終わり、失敗扱いで再起動されますが、60 秒おきなので負荷にはなりません。
+- launchd の KeepAlive は `{"SuccessfulExit": false}` です。正常に止めた daemon は再起動しません。
+- OS から起動する daemon には `--json` を付けません。launchd 等の標準入力は `/dev/null` で、
+  EOF を停止要求と読むと起動直後に止まるためです。
+- 起動時に timer が登録されたままなら `warning`（`timer_installed`）を出します。
+  同期は `sync_lock` で直列化されるので、放置しても壊れはしません。
+- 監視イベントの「自分の書き込み」判定は、書いたパスとハッシュを覚える代わりに、
+  「現在の内容が直近の同期で合意した版（base manifest）と同じなら捨てる」にしました。
+  同期の適用で書いたファイルも、何も変えずに保存しただけのファイルも同じ規則で捨てられます。
+- `--json` で標準入力を読むスレッドは、インスタンスロックを取れた後にだけ起動します。
+  二重起動で即終了するプロセスが標準入力の読み取り中に終わると、Python が終了時に異常終了するためです。
+
+### 13.3 `sync --now` と Stop フック（§5）
+
+- フックからは `bindery sync --now --quiet` ではなく **`bindery hook <client>`** を呼びます。
+  Codex の `notify` はターンの JSON を最後の引数として付け足すので、`sync` の引数解析が失敗します。
+  `hook` は残りの引数を無視し、標準入力を読まず、常に終了コード 0 で終わります。
+- `sync --now --quiet` も常に 0 で終わります。Claude Code の Stop フックは終了コード 2 で
+  エージェントの終了を止めてしまうため、同期の失敗（`blocked` は 2）がそこに漏れないようにしています。
+- フックの自動登録（`bindery install` の一部にする案）は今回は行わず、`templates/hooks/` に
+  設定の断片を同梱して README で案内しました。`~/.claude/settings.json` と Codex の `config.toml`
+  は利用者の設定が多く、Codex の `notify` は1つしか持てないため、上書きの判断を利用者に残します。
+
+### 13.4 リース（§6）
+
+- ローカルの表には公開しない `owner`（プロセスごとのトークン）を持たせました。同じ端末の
+  Claude Code 2セッションは `holder` がどちらも `claude@<machine>` になりますが、`owner` が違うので
+  互いを排除します。manifest に載るのは `holder` と `expires_at` だけです。
+- MCP サーバーのハートビートは「書き込みが続いている間だけ」延長します。最後の書き込みから
+  10 分経ったリースは延長せずに解放します。§6.4 の「プロセスが生きている間」だと、1回書いただけの
+  ノートがセッションの間（数時間）ほかのエージェントから書けなくなるためです。
+- `memory_learn` はリースを **取らず、確認だけ** します。他者が有効なリースを持っていれば
+  （GUI からジャーナルを編集中など）書かずに `lease_held` を返します。追記どうしは取り合わないので、
+  同時に学習する複数のエージェントが互いを拒否しません。
+- 保留したパス（§6.5）は、リモートの版をそのまま manifest に載せ直します（リモートが削除していれば
+  載せない）。リモート側の変更を取り消さないためです。リモートが変わっていれば、その版は
+  衝突コピーとして手元に置かれます（既存の秘密情報保留と同じ扱い）。
+- リースの公開（manifest の `leases`）は、自端末のリースの増減、または公開済みの期限が残り 5 分を
+  切ってローカルの期限のほうが長いときだけ新しいコミットを作ります。リースが1つもなければ
+  `leases` キー自体を書かないので、リースを使わない Vault の manifest は以前と同じです。
+
+### 13.5 自動マージ（§7）
+
+- 第一段は、両側の版のどちらかに秘密情報らしき内容があると行いません（`merge_failures` に
+  「contains secret-like content」と記録し、両版を残します）。
+- 削除と編集がぶつかった場合は、従来どおり編集された版が残ります。そのことを `merge_failures` に
+  記録して知らせます（削除された側には残す内容がないため、「両版を残す」はこれと同じ結果です）。
+- `pending_merges` は `merge_command` が設定されているときだけ記録します。
+- 検証には §7.3 に加えて「どちらかの版にあった front matter が消えていないこと」を入れました。
+- 第二段の後に元のパスへ書いた結果は、通常のローカル編集として daemon の監視が拾い、次の同期で送られます。
+- 「意味的な矛盾」はコマンド側で判定します。同梱の `templates/merge/llm-merge.py` は、モデルが
+  矛盾を報告したら終了コード 3 を返し、両版を残します。
+
+### 13.6 クライアントと権限（§8・§9）
+
+- レジストリの `id` は既存の CLI と GUI に合わせ、Claude Code は `claude`（調査表の `claude-code` ではない）です。
+  codex-multi のアカウント（`codex:<name>`）は `BINDERY_CLIENT=codex` で登録し、Codex の権限に従います。
+- 書式は `mcpServers`、`servers`、`copilot`、`amp`、`context_servers`、`opencode`、`toml` の7種類です。
+  YAML（Continue、goose）、独自形式（Crush）、UI のみのクライアント、公式に確認できなかったものは
+  `manual` とし、`bindery install <id>` で汎用の `mcpServers` JSON と手順を表示するだけで、推測した
+  場所には書きません（`--write` で指定すると終了コード 2）。
+- Vault の自動検出（`--vault` なしのコマンド）が読むのは、従来の5クライアントの設定だけです。
+  Zed の `settings.json` のようにコメント付き JSON が普通のファイルを読めないとき、
+  索引コマンドが止まらないようにするためです。
+- 呼び出し元の推定（`BINDERY_CLIENT` 未設定時）は、親プロセスをたどって既知のエージェントの
+  実行ファイルを探します（POSIX のみ。Windows では `unknown` = 「その他のAI」）。
+- `permissions.json` の形は `{"version": 1, "groups": {"<id or other>": {"<key>": false}}}` です。
+  `clients set` で指定した項目だけを持ち、書かれていない項目は ON です。
