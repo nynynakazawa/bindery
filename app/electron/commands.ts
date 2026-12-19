@@ -1,4 +1,4 @@
-import { access, constants, readFile, readdir, writeFile } from "node:fs/promises";
+import { access, constants, readFile, readdir, stat, writeFile } from "node:fs/promises";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import os from "node:os";
@@ -28,7 +28,7 @@ export async function executableExists(candidate: string): Promise<boolean> {
   if (!isAbsoluteExecutable(candidate)) return false;
   try {
     await access(candidate, constants.X_OK);
-    return true;
+    return (await stat(candidate)).isFile();
   } catch {
     return false;
   }
@@ -41,17 +41,29 @@ export async function findExecutable(candidates: string[]): Promise<string | nul
   return null;
 }
 
-export async function runAbsoluteCommand(executable: string, args: string[], timeout = COMMAND_TIMEOUT_MS, maxBuffer = MAX_OUTPUT_BYTES): Promise<CommandOutput> {
+export interface CommandOptions {
+  timeout?: number;
+  maxBuffer?: number;
+  stdin?: string;
+  client?: "gui";
+}
+
+export async function runAbsoluteCommand(executable: string, args: string[], options: CommandOptions = {}): Promise<CommandOutput> {
   if (!isAbsoluteExecutable(executable)) throw new Error("Executable must be an absolute path");
   if (args.some((arg) => typeof arg !== "string" || /[\u0000]/u.test(arg))) throw new Error("Invalid command argument");
   try {
-    const result = await execFileAsync(executable, args, {
+    const pending = execFileAsync(executable, args, {
       shell: false,
       windowsHide: true,
-      timeout,
-      maxBuffer,
+      timeout: options.timeout ?? COMMAND_TIMEOUT_MS,
+      maxBuffer: options.maxBuffer ?? MAX_OUTPUT_BYTES,
+      env: { ...process.env, PYTHONIOENCODING: "utf-8", ...(options.client ? { BINDERY_CLIENT: options.client } : {}) },
       encoding: "utf8",
     });
+    // A CLI can reject arguments or a lease before consuming all of stdin.
+    pending.child.stdin?.on("error", () => {});
+    pending.child.stdin?.end(options.stdin, "utf8");
+    const result = await pending;
     return { stdout: result.stdout, stderr: result.stderr, code: 0 };
   } catch (error) {
     const failure = error as NodeJS.ErrnoException & { stdout?: string; stderr?: string; code?: number | string; killed?: boolean };
@@ -66,8 +78,8 @@ export function parseJson<T>(stdout: string): T {
   return JSON.parse(trimmed) as T;
 }
 
-export async function runJsonCommand<T>(executable: string, args: string[], options: { maxBuffer?: number; timeout?: number } = {}): Promise<JsonCommandResult<T>> {
-  const output = await runAbsoluteCommand(executable, args, options.timeout, options.maxBuffer);
+export async function runJsonCommand<T>(executable: string, args: string[], options: CommandOptions = {}): Promise<JsonCommandResult<T>> {
+  const output = await runAbsoluteCommand(executable, args, options);
   try {
     return { value: parseJson<T>(output.stdout), output, error: null };
   } catch (error) {
@@ -75,25 +87,21 @@ export async function runJsonCommand<T>(executable: string, args: string[], opti
   }
 }
 
-export function binderyCandidates(home = os.homedir()): string[] {
-  return [
-    path.join(home, ".local", "bin", "bindery"),
-    path.join(home, ".cargo", "bin", "bindery"),
-    "/opt/homebrew/bin/bindery",
-    "/usr/local/bin/bindery",
-    "/usr/bin/bindery",
+export function commandCandidates(name: string, home = os.homedir()): string[] {
+  const executable = process.platform === "win32" ? `${name}.exe` : name;
+  const common = [path.join(home, ".local", "bin"), path.join(home, ".cargo", "bin")];
+  const directories = [
+    name === "bindery" ? process.env.UV_TOOL_BIN_DIR : process.env.UV_INSTALL_DIR,
+    ...(process.env.PATH ?? "").split(path.delimiter).map((dir) => dir.replace(/^"(.*)"$/u, "$1")),
+    ...common,
+    ...(process.platform === "darwin" ? ["/opt/homebrew/bin"] : []),
+    ...(process.platform !== "win32" ? ["/usr/local/bin", "/usr/bin"] : []),
   ];
+  return [...new Set(directories.filter((dir): dir is string => Boolean(dir && path.isAbsolute(dir))).map((dir) => path.join(dir, executable)))];
 }
 
-export function uvCandidates(home = os.homedir()): string[] {
-  return [
-    path.join(home, ".local", "bin", "uv"),
-    path.join(home, ".cargo", "bin", "uv"),
-    "/opt/homebrew/bin/uv",
-    "/usr/local/bin/uv",
-    "/usr/bin/uv",
-  ];
-}
+export const binderyCandidates = () => commandCandidates("bindery");
+export const uvCandidates = () => commandCandidates("uv");
 
 export async function readSavedBinderyPath(filePath: string): Promise<string | null> {
   try {

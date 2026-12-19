@@ -63,7 +63,7 @@ export function MemoryView({ rankings, recent, open }: {
             startAdornment: <InputAdornment position="start"><SearchOutlined /></InputAdornment>,
             endAdornment: <InputAdornment position="end">
               {state.kind === "loading" && <CircularProgress size={16} />}
-              {query ? <IconButton size="small" aria-label={t("memory.clearSearch")} onClick={() => { change(""); input.current?.focus(); }}><ClearOutlined /></IconButton> : <kbd>⌘K</kbd>}
+              {query ? <IconButton size="small" aria-label={t("memory.clearSearch")} onClick={() => { change(""); input.current?.focus(); }}><ClearOutlined /></IconButton> : <kbd>{navigator.platform.startsWith("Mac") ? "⌘K" : "Ctrl+K"}</kbd>}
             </InputAdornment>,
           },
         }} />
