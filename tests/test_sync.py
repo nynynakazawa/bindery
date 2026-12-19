@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import io
 import json
+import os
 import plistlib
 import shlex
 import subprocess
@@ -1332,6 +1333,7 @@ def test_network_git_operations_get_a_longer_configurable_timeout(monkeypatch):
     assert sync._network_timeout() >= 300
 
 
+@pytest.mark.skipif(not hasattr(os, "killpg"), reason="exercises POSIX /bin/sh and process groups")
 def test_timeout_kills_the_whole_process_group(tmp_path):
     marker = tmp_path / "child-survived"
     # The shell starts a background child (standing in for ssh) and waits.

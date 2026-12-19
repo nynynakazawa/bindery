@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
+import io
 import json
 import os
 import random
 import subprocess
 import sys
-import time
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
@@ -16,6 +17,7 @@ import pytest
 from bindery import daemon, platforms, sync
 from bindery.cli import main
 from bindery.config import Config
+from tests.subprocess_helpers import stdio_process
 from tests.test_platforms import TASK_NS, _windows_python, calls, home  # noqa: F401 - fixtures
 from tests.test_sync_portable import _init, _ok
 
@@ -258,50 +260,85 @@ def test_temporary_and_excluded_files_are_ignored(config):
     assert daemon.relevant_path(config, config.vault.parent / "outside.md") is None
 
 
+@pytest.mark.parametrize("broken_pipe", [False, True], ids=["eof", "broken-pipe"])
+def test_stdin_watch_stops_when_parent_pipe_closes(config, monkeypatch, broken_pipe):
+    class ParentPipe(io.BytesIO):
+        def read(self, size=-1):
+            chunk = super().read(size)
+            if not chunk and broken_pipe:
+                raise BrokenPipeError("parent closed stdin")
+            return chunk
+
+    buf = ParentPipe(b"ignored input")
+    monkeypatch.setattr(sys, "stdin", io.TextIOWrapper(buf))
+    instance, _, _ = _daemon(config, FakeClock())
+    daemon._watch_stdin(instance)
+    assert instance.stop.is_set()
+    assert instance.stop_reason == "stdin_closed"
+
+
 # ------------------------------------------------------------ a real process
 
 def _spawn(config, *extra):
-    env = {**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[1] / "src")}
-    return subprocess.Popen(
-        [sys.executable, "-m", "bindery", "daemon", "--json", "--vault", str(config.vault),
-         "--state-dir", str(config.state_dir), *extra],
-        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, text=True,
+    env = {
+        **os.environ,
+        "PYTHONPATH": str(Path(__file__).resolve().parents[1] / "src"),
+        "PYTHONIOENCODING": "utf-8",
+    }
+    return stdio_process(
+        sys.executable, "-m", "bindery", "daemon", "--json", "--vault", str(config.vault),
+        "--state-dir", str(config.state_dir), *extra, env=env,
     )
 
 
-def _next_event(process, wanted: str, timeout: float = 60.0) -> dict:
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        line = process.stdout.readline()
-        if not line:
-            break
-        event = json.loads(line)
-        if event["event"] == wanted:
-            return event
-    raise AssertionError(f"no {wanted} event")
+async def _next_event(stdout, wanted: str, timeout: float = 60.0) -> dict:
+    seen = []
+    try:
+        async with asyncio.timeout(timeout):
+            while line := await stdout.readline():
+                event = json.loads(line)
+                if event["event"] == wanted:
+                    return event
+                seen.append(event)
+    except TimeoutError as exc:
+        raise AssertionError(f"timed out waiting for {wanted}; preceding events: {seen}") from exc
+    raise AssertionError(f"stdout closed before {wanted}; preceding events: {seen}")
+
+
+def test_missing_daemon_event_times_out_with_stdout_still_open():
+    async def read():
+        stdout = asyncio.StreamReader()
+        stdout.feed_data(b'{"event":"started"}\n')
+        await _next_event(stdout, "stopping", timeout=0.05)
+
+    with pytest.raises(AssertionError, match="timed out waiting for stopping.*started"):
+        asyncio.run(read())
 
 
 def test_the_daemon_process_syncs_an_edit_and_stops_when_stdin_closes(tmp_path):
     ca, _remote = _init(tmp_path, {"note.md": b"# Note\n\none\n"})
     _ok(ca)
-    process = _spawn(ca)
-    try:
-        started = _next_event(process, "started")
-        assert started["pid"] == process.pid and started["watcher"] in {"native", "polling"}
-        _next_event(process, "sync_finished")  # startup sync
-        second = _spawn(ca)
-        assert second.wait(timeout=60) == daemon.EXIT_ALREADY_RUNNING
-        assert json.loads(second.stdout.readline())["event"] == "already_running"
-        (ca.vault / "note.md").write_text("# Note\n\none\ntwo\n", encoding="utf-8")
-        finished = _next_event(process, "sync_finished")
-        assert finished["exit_code"] == 0
-        process.stdin.close()
-        stopping = _next_event(process, "stopping", timeout=30)
-        assert stopping["reason"] == "stdin_closed"
-        assert process.wait(timeout=30) == 0
-    finally:
-        if process.poll() is None:
-            process.kill()
+
+    async def run():
+        async with _spawn(ca) as process:
+            started = await _next_event(process.stdout, "started")
+            assert started["pid"] == process.pid and started["watcher"] in {"native", "polling"}
+            startup = await _next_event(process.stdout, "sync_finished")
+            assert startup["exit_code"] == 0, startup
+            async with _spawn(ca) as second:
+                await _next_event(second.stdout, "already_running")
+                assert await asyncio.wait_for(second.wait(), timeout=30) == daemon.EXIT_ALREADY_RUNNING
+            (ca.vault / "note.md").write_text("# Note\n\none\ntwo\n", encoding="utf-8")
+            sync_started = await _next_event(process.stdout, "sync_started")
+            assert sync_started["reason"] == "watch"
+            finished = await _next_event(process.stdout, "sync_finished")
+            assert finished["exit_code"] == 0, finished
+            process.stdin.close()
+            stopping = await _next_event(process.stdout, "stopping", timeout=30)
+            assert stopping["reason"] == "stdin_closed"
+            assert await asyncio.wait_for(process.wait(), timeout=30) == 0
+
+    asyncio.run(run())
 
 
 # ------------------------------------------------------------ sync --now

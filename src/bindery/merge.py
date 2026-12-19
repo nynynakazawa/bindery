@@ -236,8 +236,7 @@ def run_merge_command(command: list[str], rel: str, base: bytes, local: bytes, r
         try:
             stdout, stderr = process.communicate(timeout=timeout)
         except subprocess.TimeoutExpired:
-            platforms.kill_process_tree(process)
-            process.communicate()
+            platforms.stop_timed_out_process(process)
             return CommandResult(False, reason=f"merge command timed out after {int(timeout)}s")
         if process.returncode != 0:
             detail = (stderr + b"\n" + stdout).decode("utf-8", "replace")
