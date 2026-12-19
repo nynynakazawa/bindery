@@ -119,6 +119,21 @@ def kill_process_tree(process: subprocess.Popen) -> None:
         pass
 
 
+def stop_timed_out_process(process: subprocess.Popen) -> None:
+    """Kill and reap a timed-out child without waiting indefinitely for pipe EOF."""
+    kill_process_tree(process)
+    try:
+        process.communicate(timeout=5)
+    except subprocess.TimeoutExpired:
+        # A surviving descendant can still own the pipe handles, for example
+        # if taskkill could not find the original parent. Wait on the process
+        # itself so those handles cannot prevent its caller from timing out.
+        try:
+            process.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            pass
+
+
 # --------------------------------------------------------------------------
 # Scheduler
 # --------------------------------------------------------------------------

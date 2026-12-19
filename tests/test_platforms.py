@@ -227,6 +227,46 @@ def test_kill_process_tree_uses_taskkill_without_killpg(monkeypatch):
     assert process.killed  # git itself still stops
 
 
+def test_git_timeout_survives_a_descendant_holding_windows_pipes_open(monkeypatch):
+    monkeypatch.delattr(os, "killpg", raising=False)
+    monkeypatch.delattr(os, "setsid", raising=False)
+    calls = []
+
+    class Process:
+        pid = 4242
+
+        def communicate(self, input=None, timeout=None):
+            calls.append(("communicate", timeout))
+            assert timeout is not None, "a surviving descendant can keep the pipes open"
+            raise subprocess.TimeoutExpired("git", timeout)
+
+        def kill(self):
+            calls.append(("kill",))
+
+        def wait(self, *, timeout):
+            calls.append(("wait", timeout))
+            return 1
+
+    def taskkill(command, **kwargs):
+        calls.append(("taskkill", command))
+        return subprocess.CompletedProcess(command, 128)
+
+    monkeypatch.setattr(platforms.subprocess, "Popen", lambda *args, **kwargs: Process())
+    monkeypatch.setattr(platforms.subprocess, "run", taskkill)
+
+    with pytest.raises(subprocess.TimeoutExpired) as original:
+        sync._run_killing_group(["git"], input_data=None, env={}, timeout=0.5)
+
+    assert original.value.timeout == 0.5
+    assert calls == [
+        ("communicate", 0.5),
+        ("taskkill", ["taskkill", "/PID", "4242", "/T", "/F"]),
+        ("kill",),
+        ("communicate", 5),
+        ("wait", 5),
+    ]
+
+
 def test_key_store_is_a_file_everywhere_but_macos(tmp_path, monkeypatch):
     for value, expected in (("darwin", "keychain"), ("linux", "file"), ("win32", "file")):
         monkeypatch.setattr(sync.sys, "platform", value)

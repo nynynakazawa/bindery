@@ -11,6 +11,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
+import signal
+import sys
 
 import pytest
 from mcp import Client, Implementation
@@ -18,6 +21,7 @@ from mcp import Client, Implementation
 from bindery import sync
 from bindery.config import Config
 from bindery.server import build_server
+from tests.subprocess_helpers import stdio_process
 
 
 @pytest.fixture
@@ -229,15 +233,15 @@ def test_a_quiet_session_records_nothing(config):
     assert not list((config.vault / "journal").rglob("*.md"))
 
 
-def test_a_terminated_server_still_writes_its_session_record(config, tmp_path):
-    """Quitting an agent sends SIGTERM, which is the common way a session ends."""
-    import json
-    import os
-    import signal
-    import subprocess
-    import sys
+@pytest.mark.parametrize("shutdown", [
+    "stdin-eof",
+    pytest.param("sigterm", marks=pytest.mark.skipif(
+        sys.platform == "win32", reason="Windows Popen sends SIGTERM via TerminateProcess",
+    )),
+])
+def test_a_disconnected_server_still_writes_its_session_record(config, shutdown):
     import textwrap
-    import time
+    from pathlib import Path
 
     script = textwrap.dedent(
         """
@@ -252,36 +256,42 @@ def test_a_terminated_server_still_writes_its_session_record(config, tmp_path):
         serve(config)
         """
     )
-    src = str(__import__("pathlib").Path(__file__).resolve().parents[1] / "src")
-    env = {**os.environ, "BINDERY_EPISODES": "0", "BINDERY_SEMANTIC": "0"}
-    process = subprocess.Popen(
-        [sys.executable, "-c", script, src, str(config.vault), str(config.state_dir)],
-        stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, env=env,
+    src = str(Path(__file__).resolve().parents[1] / "src")
+    env = {**os.environ, "BINDERY_EPISODES": "0", "BINDERY_SEMANTIC": "0", "PYTHONIOENCODING": "utf-8"}
+    messages = (
+        {"jsonrpc": "2.0", "id": 1, "method": "initialize",
+         "params": {"protocolVersion": "2025-06-18", "capabilities": {},
+                    "clientInfo": {"name": "t", "version": "1"}}},
+        {"jsonrpc": "2.0", "method": "notifications/initialized"},
+        {"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+         "params": {"name": "memory_search", "arguments": {"query": "missing alpha"}}},
+        {"jsonrpc": "2.0", "id": 3, "method": "tools/call",
+         "params": {"name": "memory_search", "arguments": {"query": "missing beta"}}},
     )
-    try:
-        for message in (
-            {"jsonrpc": "2.0", "id": 1, "method": "initialize",
-             "params": {"protocolVersion": "2025-06-18", "capabilities": {},
-                        "clientInfo": {"name": "t", "version": "1"}}},
-            {"jsonrpc": "2.0", "method": "notifications/initialized"},
-            {"jsonrpc": "2.0", "id": 2, "method": "tools/call",
-             "params": {"name": "memory_search", "arguments": {"query": "missing alpha"}}},
-            {"jsonrpc": "2.0", "id": 3, "method": "tools/call",
-             "params": {"name": "memory_search", "arguments": {"query": "missing beta"}}},
-        ):
-            process.stdin.write(json.dumps(message) + "\n")
-            process.stdin.flush()
-        deadline = time.time() + 20
-        seen = 0
-        while seen < 3 and time.time() < deadline:
-            if process.stdout.readline():
-                seen += 1
-        process.send_signal(signal.SIGTERM)
-        process.wait(timeout=20)
-    finally:
-        if process.poll() is None:  # pragma: no cover
-            process.kill()
+
+    async def run():
+        async with stdio_process(
+            sys.executable, "-c", script, src, str(config.vault), str(config.state_dir), env=env,
+        ) as process:
+            async with asyncio.timeout(30):
+                for message in messages:
+                    process.stdin.write((json.dumps(message) + "\n").encode("utf-8"))
+                await process.stdin.drain()
+                pending = {1, 2, 3}
+                while pending:
+                    line = await process.stdout.readline()
+                    assert line, f"MCP server exited before responding to {pending}"
+                    response = json.loads(line)
+                    assert "error" not in response, response
+                    pending.discard(response.get("id"))
+            if shutdown == "sigterm":
+                process.send_signal(signal.SIGTERM)
+            else:
+                process.stdin.close()
+            assert await asyncio.wait_for(process.wait(), timeout=30) == 0
+
+    _run(run())
 
     records = list((config.vault / "journal" / "sessions").glob("*.md"))
-    assert records, "SIGTERM lost the session record"
+    assert records, f"{shutdown} lost the session record"
     assert "missing alpha" in records[0].read_text(encoding="utf-8")

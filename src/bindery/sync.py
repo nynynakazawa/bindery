@@ -342,10 +342,7 @@ def _run_killing_group(command: list[str], *, input_data: bytes | None, env: dic
     try:
         stdout, stderr = process.communicate(input=input_data, timeout=timeout)
     except subprocess.TimeoutExpired:
-        # os.killpg does not exist on Windows; the platform layer walks the
-        # process tree there instead of crashing the sync with AttributeError.
-        platforms.kill_process_tree(process)
-        process.communicate()
+        platforms.stop_timed_out_process(process)
         raise
     return subprocess.CompletedProcess(command, process.returncode, stdout, stderr)
 
