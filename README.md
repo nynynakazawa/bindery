@@ -642,8 +642,10 @@ and no shell is involved:
 ```
 
 [`templates/merge/llm-merge.py`](templates/merge/llm-merge.py) turns any LLM
-CLI (`claude -p`, `codex exec`, `gemini -p`, `ollama run <model>`) into a merge
-command. **The full text of both versions is passed to that command**, and to
+CLI (`claude -p`, `codex exec --skip-git-repo-check`, `gemini -p`,
+`ollama run <model>`) into a merge command. Codex needs `--skip-git-repo-check`
+because the command runs in a temporary directory, not a trusted Git repository;
+without it `codex exec` stops with "Not inside a trusted directory". **The full text of both versions is passed to that command**, and to
 its service if it is a cloud model. The result is used only if it has no
 conflict markers, keeps the front matter intact, is not empty or oversized, and
 adds no secret-like text; otherwise both versions stay and the failure is listed

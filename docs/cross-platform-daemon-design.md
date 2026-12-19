@@ -717,6 +717,9 @@ bindery hook <client> [...]     # エージェントの Stop フック用。残�
 - 第二段の後に元のパスへ書いた結果は、通常のローカル編集として daemon の監視が拾い、次の同期で送られます。
 - 「意味的な矛盾」はコマンド側で判定します。同梱の `templates/merge/llm-merge.py` は、モデルが
   矛盾を報告したら終了コード 3 を返し、両版を残します。
+- Codex を使う場合は `codex exec --skip-git-repo-check` を指定します。マージコマンドは一時ディレクトリで
+  動くため、このフラグがないと `codex exec` は "Not inside a trusted directory" で終了コード 1 になります
+  （2026-12-20 の実機確認）。`claude -p` はそのままで動きます。
 
 ### 13.6 クライアントと権限（§8・§9）
 

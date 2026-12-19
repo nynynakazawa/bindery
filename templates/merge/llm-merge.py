@@ -11,7 +11,10 @@ inline) is appended as its last argument, and the CLI's standard output is
 taken as the merged note. Examples of the part after "--":
 
     claude -p                 # Claude Code, print mode
-    codex exec                # Codex, non-interactive
+    codex exec --skip-git-repo-check
+                              # Codex, non-interactive; the flag is required
+                              # because the CLI runs in a temporary directory,
+                              # which Codex refuses as "Not inside a trusted directory"
     gemini -p                 # Gemini CLI
     ollama run llama3.1       # a local model through Ollama
 

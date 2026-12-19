@@ -581,7 +581,9 @@ daemon がいなければその場で同期します。
 ```
 
 [`templates/merge/llm-merge.py`](templates/merge/llm-merge.py) を使うと、任意の LLM の CLI
-（`claude -p`、`codex exec`、`gemini -p`、`ollama run <model>`）をマージ用のコマンドにできます。
+（`claude -p`、`codex exec --skip-git-repo-check`、`gemini -p`、`ollama run <model>`）をマージ用のコマンドにできます。
+Codex に `--skip-git-repo-check` が要るのは、コマンドが信頼済みの Git リポジトリではなく一時ディレクトリで動くためです。
+付けないと `codex exec` は "Not inside a trusted directory" で止まります。
 **両方の版の全文がそのコマンドに渡ります**。クラウドのモデルなら、そのサービスにも渡ります。
 結果は、衝突マーカーがない、front matter が壊れていない、空でも大きすぎもしない、秘密情報らしき文字列を
 新たに含まない、のすべてを満たすときだけ採用し、それ以外は両方の版を残して `merge_failures` に記録します。
