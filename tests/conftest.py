@@ -27,6 +27,13 @@ def no_real_sessions(monkeypatch):
     monkeypatch.setenv("BINDERY_SEMANTIC", "0")
 
 
+@pytest.fixture(autouse=True)
+def use_file_key_store(monkeypatch):
+    # Test keys belong in temporary state directories, including in daemon
+    # subprocesses that inherit this environment.
+    monkeypatch.setenv("BINDERY_KEY_STORE", "file")
+
+
 @pytest.fixture
 def vault(tmp_path):
     directory = tmp_path / "vault"
