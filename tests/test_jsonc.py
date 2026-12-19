@@ -251,3 +251,19 @@ def test_a_non_object_container_in_jsonc_is_left_alone(config, home, capsys):
     assert main(["install", "zed", "--write", "--vault", str(config.vault)]) == 1
     assert path.read_text(encoding="utf-8") == original
     assert "non-object" in capsys.readouterr().err
+
+
+def test_crlf_files_get_crlf_lines():
+    original = '{\r\n  // keep\r\n  "a": [1],\r\n}\r\n'
+    for updated in (jsonc.set_member(original, ["b", "c"], {"d": 1}),
+                    jsonc.append_item(original, ["a"], 2)):
+        assert updated.startswith('{\r\n  // keep\r\n')
+        assert "\n" not in updated.replace("\r\n", "")
+    assert jsonc.loads(jsonc.append_item(original, ["a"], 2)) == {"a": [1, 2]}
+
+
+def test_mixed_line_endings_are_left_as_they_are():
+    original = '{\r\n  "a": 1\n}\n'
+    updated = jsonc.set_member(original, ["b"], 2)
+    assert updated.startswith('{\r\n  "a": 1')
+    assert jsonc.loads(updated) == {"a": 1, "b": 2}

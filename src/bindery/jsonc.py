@@ -356,8 +356,25 @@ def _walk(root: _Node, path: list[str]) -> tuple[_Node, int, _Member | None]:
     raise AssertionError("unreachable")
 
 
+def _keeping_line_endings(text: str, edit) -> str:
+    """Run ``edit`` so the lines it inserts end the way the file's lines do.
+
+    Edits are built with ``\\n``. A file that uses CRLF throughout (written on
+    Windows) is edited as LF and converted back, which restores every original
+    byte and gives the inserted lines CRLF too. Files with mixed or LF endings
+    are edited as they are.
+    """
+    if "\r\n" in text and text.count("\r\n") == text.count("\n"):
+        return edit(text.replace("\r\n", "\n")).replace("\n", "\r\n")
+    return edit(text)
+
+
 def set_member(text: str, path: list[str], value: object) -> str:
     """Set ``path`` (a list of object keys) to ``value``, creating objects on the way."""
+    return _keeping_line_endings(text, lambda lf: _set_member(lf, path, value))
+
+
+def _set_member(text: str, path: list[str], value: object) -> str:
     if not path:
         raise ValueError("path must name at least one key")
     root = _parse(text)
@@ -394,12 +411,16 @@ def set_member(text: str, path: list[str], value: object) -> str:
 
 def append_item(text: str, path: list[str], value: object) -> str:
     """Append ``value`` to the array at ``path``, creating ``[value]`` if absent."""
+    return _keeping_line_endings(text, lambda lf: _append_item(lf, path, value))
+
+
+def _append_item(text: str, path: list[str], value: object) -> str:
     root = _parse(text)
     if root is None or root.kind != "object":
-        return set_member(text, path, [value])
+        return _set_member(text, path, [value])
     node, _depth, member = _walk(root, path)
     if member is None:
-        return set_member(text, path, [value])
+        return _set_member(text, path, [value])
     array = member.value
     if array.kind != "array":
         raise JsoncError(f"{path[-1]!r} is not an array")

@@ -138,7 +138,28 @@ def test_broken_claude_settings_are_left_untouched(config, home, capsys, origina
     assert "left untouched" in capsys.readouterr().err
 
 
+def test_claude_crlf_settings_get_crlf_lines():
+    original = '{\r\n  // my settings\r\n  "model": "opus",\r\n}\r\n'
+    updated, status = hooks.register_claude(original, "bindery hook claude")
+    assert status == hooks.ADDED
+    assert updated.startswith('{\r\n  // my settings\r\n  "model": "opus",\r\n')
+    assert "\n" not in updated.replace("\r\n", "")
+    assert jsonc.loads(updated)["hooks"]["Stop"][0]["hooks"][0]["command"] == "bindery hook claude"
+
+
 # ------------------------------------------------------------ Codex
+
+
+def test_codex_crlf_config_gets_crlf_lines():
+    original = 'model = "gpt"\r\n\r\n# servers\r\n[mcp_servers.other]\r\ncommand = "other"\r\n'
+    updated, status = hooks.register_codex(original, [BINDERY, "hook", "codex"])
+    assert status == hooks.ADDED
+    assert updated == (
+        'model = "gpt"\r\n\r\n'
+        f'notify = ["{BINDERY}", "hook", "codex"]\r\n\r\n'
+        '# servers\r\n[mcp_servers.other]\r\ncommand = "other"\r\n'
+    )
+    assert hooks.register_codex(updated, [BINDERY, "hook", "codex"]) == (updated, hooks.PRESENT)
 
 
 def test_codex_without_notify_gets_ours_above_the_first_table(config, home):

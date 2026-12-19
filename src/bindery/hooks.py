@@ -133,6 +133,11 @@ def register_codex(raw: str, argv: list[str]) -> tuple[str, str]:
     Returns the text unchanged with :data:`CONFLICT` when someone else's
     ``notify`` is already there.
     """
+    if "\r\n" in raw and raw.count("\r\n") == raw.count("\n"):
+        # A CRLF file (edited on Windows): insert CRLF lines too, rather than
+        # leaving the file with mixed line endings.
+        updated, status = register_codex(raw.replace("\r\n", "\n"), argv)
+        return (raw, status) if status != ADDED else (updated.replace("\n", "\r\n"), status)
     try:
         data = tomllib.loads(raw)
     except tomllib.TOMLDecodeError as exc:
