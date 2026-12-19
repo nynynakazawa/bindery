@@ -38,10 +38,12 @@ export function ClientPermissionsView() {
       const updated = await api.setClientPermission(change);
       if (updated.error !== null) setSaveError(updated.error);
       else {
-        const clients = data.clients.some((client) => change.id === "other" ? client.group === "other" : client.id === change.id)
+        const matchesUpdatedGroup = (client: ClientPermissions) =>
+          updated.id === "other" ? client.group === "other" : client.id === updated.id;
+        const clients = data.clients.some(matchesUpdatedGroup)
           ? data.clients : groupPermissions(data.clients);
         replace({ error: null, clients: clients.map((client) =>
-          (change.id === "other" ? client.group === "other" : client.id === change.id)
+          matchesUpdatedGroup(client)
             ? { ...client, permissions: { ...client.permissions, [updated.permission]: updated.value } }
             : client) });
       }

@@ -223,7 +223,8 @@ async function listClientPermissions(): Promise<CliResponse<{ clients: ClientPer
 
 async function setClientPermission({ id, permission, enabled }: PermissionChange): Promise<CliResponse<PermissionUpdate>> {
   const result = await runContract<PermissionUpdate>(["clients", "set", id, permission, enabled ? "on" : "off", "--json"]);
-  return contractResponse(result, (updated) => updated.ok === true && updated.id === id &&
+  // The CLI returns the shared group ID when a member of that group is updated.
+  return contractResponse(result, (updated) => updated.ok === true && (updated.id === id || updated.id === "other") &&
     updated.permission === permission && updated.value === enabled, "Could not update the permission");
 }
 

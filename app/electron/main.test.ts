@@ -119,6 +119,15 @@ it("reads and changes permissions using the GUI contract", async () => {
     .toThrow("Invalid permission change");
 });
 
+it("accepts the shared permission group's ID in place of a member ID", async () => {
+  const update = { ok: true, id: "other", permission: "write", value: false };
+  runJsonCommand.mockResolvedValueOnce({ value: update, output: { code: 0 } });
+
+  expect(await invoke(IPC_CHANNELS.setClientPermission, { id: "kimi-code", permission: "write", enabled: false }))
+    .toEqual({ ...update, error: null });
+  expect(runJsonCommand.mock.calls[0][1]).toEqual(["clients", "set", "kimi-code", "write", "off", "--json"]);
+});
+
 it("maps the indexed notes and full document contract and sends the Markdown as stdin", async () => {
   const summary = { path: "folder/日本語.md", title: "Title", updated_at: "2026-12-19T09:30:00Z", tags: ["tag"], lease: null };
   const notes = [{ ...summary, passages: 4, embedded: 2 }];
