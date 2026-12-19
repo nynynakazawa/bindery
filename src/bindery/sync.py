@@ -888,8 +888,14 @@ def _register_machine(config, label: str, *, write: bool) -> None:
         _write_json(path, {"machines": dict(sorted(machines.items()))}, mode=0o600)
 
 
-def _manifest_document(files: dict[str, dict], generation: int, previous_hash: str | None) -> dict:
-    return {"generation": generation, "previous_hash": previous_hash, "files": files}
+def _manifest_document(files: dict[str, dict], generation: int, previous_hash: str | None,
+                       leases: dict[str, dict] | None = None) -> dict:
+    document = {"generation": generation, "previous_hash": previous_hash, "files": files}
+    # Only present when someone holds a lease, so a vault that never uses
+    # them produces byte-identical manifests to earlier versions (§6.2).
+    if leases:
+        document["leases"] = leases
+    return document
 
 
 def _manifest_hash(document: dict) -> str:
@@ -1030,6 +1036,12 @@ class SyncPlan:
     conflicts: int = 0
     conflict_paths: list[str] = field(default_factory=list)
     remote_secret_paths: list[str] = field(default_factory=list)
+    #: Paths both sides changed that ``git merge-file`` merged cleanly.
+    merged_paths: list[str] = field(default_factory=list)
+    #: Conflicts kept as two versions that ``merge_command`` may still resolve.
+    pending_merges: list[dict] = field(default_factory=list)
+    #: Conflicts that were kept as two versions and need a person (§7.4).
+    merge_reports: list[dict] = field(default_factory=list)
 
 
 def _conflict_entry(data: bytes, template: dict | None = None) -> dict:
@@ -1115,11 +1127,39 @@ def _plan_claimed_conflict_copy(config, plan: SyncPlan, path: str, claim_data: b
         _reserve_plan_version(config, plan, alias, data, entry, source=source)
 
 
+def _base_content(paths: SyncPaths, master: bytes, sync_id: str, base_commit: str | None,
+                  entry: dict | None) -> bytes | None:
+    """The agreed version of a note at the last sync, or None if unavailable.
+
+    Object ids are per path, so the working tree of the private repository
+    may already hold a newer version; the base is read from the commit that
+    was accepted, which Git keeps as long as it is reachable.
+    """
+    if not base_commit or not entry:
+        return None
+    obj = str(entry.get("object", ""))
+    if not re.fullmatch(r"[0-9a-f]{32}", obj):
+        return None
+    try:
+        data = _read_object_at(paths, master, sync_id, base_commit, obj)
+    except SyncError:
+        return None
+    if _sha256(data) == entry.get("sha256"):
+        return data
+    canonical = portable.canonical_bytes(".md", data)
+    return canonical if _sha256(canonical) == entry.get("sha256") else None
+
+
 def _plan(config, paths: SyncPaths, master: bytes, sync_id: str, base_doc: dict, local_files: dict,
-          remote_doc: dict | None, remote_commit: str | None, held: set[str]) -> SyncPlan:
+          remote_doc: dict | None, remote_commit: str | None, held: set[str],
+          *, base_commit: str | None = None, record_pending_merges: bool = False) -> SyncPlan:
+    from . import merge
+
     base_files = _manifest_files(base_doc)
     remote_files = dict(_manifest_files(remote_doc or {}))
     plan = SyncPlan()
+    merged_content: dict[str, bytes] = {}
+    merge_bases: dict[str, bytes] = {}
     all_paths = sorted(set(base_files) | set(local_files) | set(remote_files))
     local_content: dict[str, bytes | None] = {}
     remote_content: dict[str, bytes | None] = {}
@@ -1162,6 +1202,27 @@ def _plan(config, paths: SyncPaths, master: bytes, sync_id: str, base_doc: dict,
             continue
         if not rel.lower().endswith(".md"):
             continue
+        if local.get("sha256") != remote.get("sha256") and not _boundary_excluded(rel, config) and not _unwritable_here(rel):
+            # Stage one of §7: a clean three-way merge replaces the conflict
+            # copy entirely. Anything it cannot settle falls through to the
+            # long-standing "keep both versions" path below.
+            base_data = _base_content(paths, master, sync_id, base_commit, base)
+            local_data, remote_data = local_content[rel], remote_content[rel]
+            try:
+                local_text, remote_text = local_data.decode("utf-8"), remote_data.decode("utf-8")
+            except (UnicodeDecodeError, AttributeError):
+                local_text = remote_text = None
+            if base_data is not None and local_text is not None:
+                if contains_secret(local_text) or contains_secret(remote_text):
+                    # Merging would hand secret-bearing text to git and maybe
+                    # to merge_command; keep both and let a person decide.
+                    plan.merge_reports.append({"path": rel, "reason": "contains secret-like content; both versions kept"})
+                else:
+                    merge_bases[rel] = base_data
+                    merged = merge.three_way(base_data, local_data, remote_data, work_dir=paths.root / "merge")
+                    if merged is not None:
+                        merged_content[rel] = merged
+                        continue
         winner, loser = (local, remote) if local["sha256"] > remote["sha256"] else (remote, local)
         loser_data = local_content[rel] if loser is local else remote_content[rel]
         conflict = _conflict_path(rel, str(loser["sha256"]))
@@ -1265,6 +1326,15 @@ def _plan(config, paths: SyncPaths, master: bytes, sync_id: str, base_doc: dict,
                 remote_content[rel].decode("utf-8")
             except UnicodeDecodeError as exc:
                 raise SyncBlocked(f"non-UTF-8 Markdown conflict: {rel}") from exc
+            merged = merged_content.get(rel)
+            if merged is not None:
+                merged_entry = {"sha256": _sha256(merged), "size": len(merged), "machine": machine_label(config)}
+                if merged_entry["sha256"] != local.get("sha256"):
+                    plan.items.append(PlanItem(rel, merged, local.get("sha256"), source="local"))
+                plan.publish[rel] = merged_entry
+                plan.base_after[rel] = dict(merged_entry)
+                plan.merged_paths.append(rel)
+                continue
             winner, loser = (local, remote) if local["sha256"] > remote["sha256"] else (remote, local)
             winner_data = local_content[rel] if winner is local else remote_content[rel]
             loser_data = local_content[rel] if loser is local else remote_content[rel]
@@ -1295,16 +1365,31 @@ def _plan(config, paths: SyncPaths, master: bytes, sync_id: str, base_doc: dict,
             plan.base_after[conflict] = dict(plan.publish[conflict])
             plan.conflicts += 1
             plan.conflict_paths.append(conflict)
+            if record_pending_merges and rel in merge_bases:
+                plan.pending_merges.append({
+                    "path": rel,
+                    "conflict_path": conflict,
+                    "base_commit": base_commit,
+                    "base_object": str(base.get("object", "")),
+                    "base_sha256": _sha256(merge_bases[rel]),
+                    "primary_sha256": _sha256(winner_data),
+                    "conflict_sha256": _sha256(loser_data),
+                    "at": _now(),
+                })
             continue
 
         if remote_changed and remote is None and local is not None and not local_changed:
             plan.items.append(PlanItem(rel, None, local.get("sha256"), delete=True, source="remote"))
             plan.base_after.pop(rel, None)
         elif remote_changed and remote is not None:
+            if local is None and base is not None and rel.lower().endswith(".md"):
+                plan.merge_reports.append({"path": rel, "reason": "deleted here but edited on another machine; the edited version was restored"})
             plan.items.append(PlanItem(rel, remote_content[rel], (local or {}).get("sha256"), source="remote"))
             plan.publish[rel] = dict(remote)
             plan.base_after[rel] = dict(remote)
         elif local is not None:
+            if remote_changed and remote is None and base is not None and local_changed and rel.lower().endswith(".md"):
+                plan.merge_reports.append({"path": rel, "reason": "deleted on another machine but edited here; the edited version was kept"})
             plan.publish[rel] = dict(local)
             plan.base_after[rel] = dict(local)
         elif base is not None:
@@ -1418,6 +1503,9 @@ def _transaction_from_plan(paths: SyncPaths, plan: SyncPlan, master: bytes, sync
         "conflicts": plan.conflicts,
         "conflict_paths": plan.conflict_paths,
         "remote_secret_paths": plan.remote_secret_paths,
+        "merged_paths": plan.merged_paths,
+        "pending_merges": plan.pending_merges,
+        "merge_reports": plan.merge_reports,
         "key_id": key_id.hex(),
     }
     _write_json(paths.transaction, transaction)
@@ -1448,6 +1536,9 @@ def _plan_from_transaction(transaction: dict) -> SyncPlan:
         conflicts=int(transaction.get("conflicts", 0) or 0),
         conflict_paths=[str(p) for p in transaction.get("conflict_paths", []) if isinstance(p, str)],
         remote_secret_paths=[str(p) for p in transaction.get("remote_secret_paths", []) if isinstance(p, str)],
+        merged_paths=[str(p) for p in transaction.get("merged_paths", []) if isinstance(p, str)],
+        pending_merges=[p for p in transaction.get("pending_merges", []) if isinstance(p, dict)],
+        merge_reports=[p for p in transaction.get("merge_reports", []) if isinstance(p, dict)],
     )
 
 
@@ -1543,7 +1634,8 @@ def transaction_item(transaction: dict, path: str) -> dict:
 
 def _write_encrypted_tree(paths: SyncPaths, config, master: bytes, sync_id: str, files: dict[str, dict], generation: int,
                           previous_hash: str | None, *, reuse_commit: str | None = None,
-                          read_previous: Callable[[str], bytes | None] | None = None) -> tuple[str, str, int, str, dict[str, dict]]:
+                          read_previous: Callable[[str], bytes | None] | None = None,
+                          leases: dict[str, dict] | None = None) -> tuple[str, str, int, str, dict[str, dict]]:
     objects = paths.repo / "objects"
     objects.mkdir(parents=True, exist_ok=True)
     _enc_key, name_key, _kid = derive_keys(master)
@@ -1592,7 +1684,7 @@ def _write_encrypted_tree(paths: SyncPaths, config, master: bytes, sync_id: str,
                 atomic_write(object_path, encrypt_object(master, sync_id, obj, data))
                 encrypted += 1
         out_files[rel] = entry
-    document = _manifest_document(out_files, generation, previous_hash)
+    document = _manifest_document(out_files, generation, previous_hash, leases)
     plaintext = _json_bytes(document)
     # The content hash is kept outside the encrypted document body only in the
     # private state. The manifest itself is authenticated by AES-GCM.
@@ -1827,6 +1919,22 @@ def _status_from_state(config, state: dict | None = None, *, include_paths: bool
         "normalized_paths": _safe_state_paths(state.get("normalized_paths")),
         "skipped_paths": _skipped_state_paths(state.get("skipped_paths")),
         "skipped_count": len(_skipped_state_paths(state.get("skipped_paths"))),
+        "scheduler_mode": scheduler_mode(config) if scheduler[0] != "unsupported" else None,
+        "daemon": _daemon_status(config),
+        "lease_deferred_paths": _safe_state_paths(state.get("lease_deferred_paths")),
+        "merged_paths": _safe_state_paths(state.get("merged_paths")),
+        "pending_merges": [
+            {"path": item.get("path"), "conflict_path": item.get("conflict_path"), "at": item.get("at")}
+            for item in state.get("pending_merges", []) or [] if isinstance(item, dict)
+        ],
+        "merge_failures": [
+            {"path": item.get("path"), "reason": item.get("reason"), "at": item.get("at")}
+            for item in state.get("merge_failures", []) or [] if isinstance(item, dict)
+        ],
+        "merge_auth_required": (
+            {"command": state["merge_auth_required"].get("command"), "at": state["merge_auth_required"].get("at")}
+            if isinstance(state.get("merge_auth_required"), dict) else None
+        ),
         "error": state.get("last_error") or state.get("blocked_reason"),
     }
     if include_paths:
@@ -1838,6 +1946,15 @@ def _status_from_state(config, state: dict | None = None, *, include_paths: bool
             status["conflict_paths"] = []
             status["error"] = status["error"] or "Vault 内の衝突コピーを確認できません"
     return status
+
+
+def _daemon_status(config) -> dict:
+    from . import daemon
+
+    try:
+        return daemon.status_for(config)
+    except Exception:
+        return {"running": False}
 
 
 def _safe_state_paths(value: object) -> list[str]:
@@ -1965,8 +2082,88 @@ def init_sync(config, remote_value: str, *, write: bool = False, allow_public_ho
         return SyncResult(1, status, _short_error(exc))
 
 
+def _lease_deferred_paths(config, local_files: dict, base_files: dict,
+                          local_leases: dict[str, dict], other_leases: dict[str, dict]) -> set[str]:
+    """Local edits to notes someone else is writing; held back until the lease ends (§6.5).
+
+    A lease on this machine records the hash its holder last wrote, so a
+    different hash is an edit that bypassed the holder (a human editor, or an
+    agent writing files directly). A lease from another machine means any
+    local edit here would collide with that machine's writer.
+    """
+    deferred: set[str] = set()
+    for rel, entry in local_files.items():
+        if not rel.lower().endswith(".md") or not _changed(entry, base_files.get(rel)):
+            continue
+        lease = local_leases.get(rel)
+        if lease is not None:
+            if lease.get("sha256") != entry.get("sha256"):
+                deferred.add(rel)
+        elif rel in other_leases:
+            deferred.add(rel)
+    return deferred
+
+
+def _leases_need_publishing(config, remote_doc: dict | None, ours: dict[str, dict]) -> bool:
+    """Whether the remote's copy of this machine's leases is out of date.
+
+    Published when a lease is taken or released, and when the published
+    expiry is close enough that peers might drop a lease that is still held -
+    not on every heartbeat, which would be a commit every two minutes.
+    """
+    from . import leases as lease_table
+
+    here = machine_label(config)
+    raw = (remote_doc or {}).get("leases") if isinstance(remote_doc, dict) else None
+    published = {
+        path: entry for path, entry in (raw.items() if isinstance(raw, dict) else [])
+        if isinstance(entry, dict) and lease_table.machine_of(str(entry.get("holder", ""))) == here
+    }
+    if {p: e.get("holder") for p, e in published.items()} != {p: e.get("holder") for p, e in ours.items()}:
+        return True
+    now = _dt.datetime.now(_dt.timezone.utc)
+    for path, entry in ours.items():
+        remote_expiry = lease_table.parse_iso(published[path].get("expires_at"))
+        local_expiry = lease_table.parse_iso(entry.get("expires_at"))
+        if remote_expiry is None or (
+            local_expiry is not None and local_expiry > remote_expiry
+            and (remote_expiry - now).total_seconds() < lease_table.REPUBLISH_BELOW_SECONDS
+        ):
+            return True
+    return False
+
+
+def _other_machine_leases(config, remote_doc: dict | None) -> dict[str, dict]:
+    from . import leases as lease_table
+
+    raw = (remote_doc or {}).get("leases") if isinstance(remote_doc, dict) else None
+    if not isinstance(raw, dict):
+        return {}
+    here = machine_label(config)
+    now = _dt.datetime.now(_dt.timezone.utc)
+    kept: dict[str, dict] = {}
+    for path, entry in raw.items():
+        if not isinstance(path, str) or not isinstance(entry, dict):
+            continue
+        holder = entry.get("holder")
+        expires = lease_table.parse_iso(entry.get("expires_at"))
+        if isinstance(holder, str) and expires is not None and expires > now and lease_table.machine_of(holder) != here:
+            kept[path] = {"holder": holder, "expires_at": entry["expires_at"]}
+    return kept
+
+
+def _merge_command_configured(config) -> bool:
+    from . import merge
+
+    return bool(merge.load_settings(Path(config.state_dir)).get("merge_command"))
+
+
 def run_sync(config, *, allow_public_host: bool = False, key_store: str | None = None,
-             include_paths: bool = False, hold_secrets: bool = False) -> SyncResult:
+             include_paths: bool = False, hold_secrets: bool = False,
+             lock_timeout: float = 10.0) -> SyncResult:
+    from . import leases as lease_table
+    from . import merge
+
     paths = paths_for(config)
     state = _load_state(paths)
     attempted_at = _now()
@@ -1988,7 +2185,7 @@ def run_sync(config, *, allow_public_host: bool = False, key_store: str | None =
         _register_machine(config, label, write=False)
         with vault_lock(config):
             _register_machine(config, label, write=True)
-        with sync_lock(config):
+        with sync_lock(config, timeout=lock_timeout):
             with vault_lock(config):
                 normalized_names = _normalize_unicode_names(config)
             # Another run can finish while this process waits for the lock.
@@ -2067,6 +2264,10 @@ def run_sync(config, *, allow_public_host: bool = False, key_store: str | None =
 
                 remote_files = _manifest_files(remote_doc or {})
                 base_files = _manifest_files(base_doc)
+                other_leases = _other_machine_leases(config, remote_doc)
+                state["remote_leases"] = other_leases
+                our_leases_private = lease_table.local_leases(config)
+                lease_deferred = _lease_deferred_paths(config, local_files, base_files, our_leases_private, other_leases)
                 transaction_info = _load_transaction(paths)
                 transaction_plan: SyncPlan | None = None
                 if transaction_info is not None:
@@ -2083,6 +2284,7 @@ def run_sync(config, *, allow_public_host: bool = False, key_store: str | None =
                         local_files, secret_paths, base_files, remote_files,
                         remote_writes=state.get("pending_remote_writes"),
                     ) if hold_secrets else set()
+                    held |= lease_deferred
                     effective_files = dict(local_files)
                     for rel in held:
                         old = base_files.get(rel)
@@ -2101,6 +2303,8 @@ def run_sync(config, *, allow_public_host: bool = False, key_store: str | None =
                         remote_doc,
                         remote_head,
                         held,
+                        base_commit=state.get("base_commit"),
+                        record_pending_merges=_merge_command_configured(config),
                     )
                 else:
                     plan = transaction_plan
@@ -2148,16 +2352,27 @@ def run_sync(config, *, allow_public_host: bool = False, key_store: str | None =
                     remote_writes=state.get("pending_remote_writes"),
                 )
                 local_held = local_secrets if hold_secrets else set()
+                our_leases_private = lease_table.local_leases(config)
+                lease_deferred = _lease_deferred_paths(config, final_files, base_files, our_leases_private, other_leases)
                 publish_files = _local_manifest_with_objects(
                     config,
                     master,
                     str(state["sync_id"]),
-                    {k: dict(v) for k, v in final_files.items() if k not in local_held},
+                    {k: dict(v) for k, v in final_files.items() if k not in local_held and k not in lease_deferred},
                 )
                 for rel in local_held:
                     old = remote_files.get(rel) if rel in plan.remote_secret_paths else base_files.get(rel)
                     if old:
                         publish_files[rel] = dict(old)
+                for rel in lease_deferred - local_held:
+                    # Keep the shared version (the remote's, if it moved)
+                    # until the lease ends; the local edit stays on disk.
+                    old = remote_files.get(rel) if remote_doc is not None else base_files.get(rel)
+                    if old:
+                        publish_files[rel] = dict(old)
+                our_leases = {path: lease_table.public(entry) for path, entry in our_leases_private.items()}
+                publish_leases = {**other_leases, **our_leases}
+                leases_stale = _leases_need_publishing(config, remote_doc, our_leases)
                 for rel, entry in remote_files.items():
                     if _unwritable_here(rel) and rel not in publish_files:
                         # Not on this disk, but still shared: republish as-is.
@@ -2169,7 +2384,7 @@ def run_sync(config, *, allow_public_host: bool = False, key_store: str | None =
                 } == {
                     path: entry.get("sha256") for path, entry in remote_files.items()
                 }
-                if remote_head is not None and not plan.conflicts and transport_same and (local_head is None or local_head == remote_head):
+                if remote_head is not None and not plan.conflicts and transport_same and not leases_stale and (local_head is None or local_head == remote_head):
                     if local_head is None:
                         _git(paths, "update-ref", f"refs/heads/{DEFAULT_BRANCH}", remote_head)
                         local_head = remote_head
@@ -2194,6 +2409,7 @@ def run_sync(config, *, allow_public_host: bool = False, key_store: str | None =
                         generation,
                         previous_hash,
                         reuse_commit=remote_head or local_head,
+                        leases=publish_leases,
                     )
                     _record_encryptions(state, key_id, encrypted)
                     commit = _git_commit(paths, local_head=local_head, remote_head=remote_head)
@@ -2237,7 +2453,18 @@ def run_sync(config, *, allow_public_host: bool = False, key_store: str | None =
                     "unportable_paths": _unportable_paths(committed_files),
                     "normalized_paths": sorted(normalized_names),
                     "skipped_paths": sorted(skipped_paths),
+                    "lease_deferred_paths": sorted(lease_deferred),
+                    "merged_paths": sorted(plan.merged_paths),
                 })
+                fresh = {item["path"]: item for item in plan.pending_merges}
+                state["pending_merges"] = [
+                    item for item in state.get("pending_merges", [])
+                    if isinstance(item, dict) and item.get("path") not in fresh
+                    and (config.vault / str(item.get("conflict_path", ""))).exists()
+                ] + list(fresh.values())
+                for report in plan.merge_reports:
+                    merge._record_failure(state, str(report.get("path")), str(report.get("reason")), _now())
+                state["last_merge_reports"] = list(plan.merge_reports)
                 _save_state(paths, state)
 
                 # Git and indexing are separate states. In particular, do not
@@ -2432,13 +2659,35 @@ def _scheduler_paths(config) -> tuple[str, int | None, Path, Path | None]:
     return location.kind, interval, files[0], files[1] if len(files) > 1 else None
 
 
+def _daemon_location(config) -> platforms.SchedulerLocation:
+    return platforms.daemon_location(vault_key(config.vault), paths_for(config).root)
+
+
+def scheduler_mode(config) -> str | None:
+    """Which job is registered for this vault: "timer", "daemon", or None."""
+    try:
+        timer = _scheduler_location(config)
+        daemon_job = _daemon_location(config)
+    except platforms.UnsupportedPlatform:
+        return None
+    if all(path.exists() for path in daemon_job.files):
+        return "daemon"
+    if all(path.exists() for path in timer.files):
+        return "timer"
+    return None
+
+
 def scheduler_status(config) -> tuple[str, int | None]:
     try:
         kind, interval, first, second = _scheduler_paths(config)
     except platforms.UnsupportedPlatform:
         return ("unsupported", None)
     files = [path for path in (first, second) if path is not None]
-    return ("installed", interval) if all(path.exists() for path in files) else ("absent", None)
+    if all(path.exists() for path in files):
+        return ("installed", interval)
+    if scheduler_mode(config) == "daemon":
+        return ("installed", None)
+    return ("absent", None)
 
 
 def _scheduler_command(config, *, hold_secrets: bool = False) -> list[str]:
@@ -2448,6 +2697,31 @@ def _scheduler_command(config, *, hold_secrets: bool = False) -> list[str]:
     if _hold_secrets(hold_secrets):
         command.append("--hold-secrets")
     return command
+
+
+def _daemon_command(config, *, hold_secrets: bool = False) -> list[str]:
+    program = platforms.scheduler_program(Path(sys.executable), shutil.which)
+    command = [*program, "daemon", "--vault", str(config.vault), "--state-dir", str(config.state_dir)]
+    if _hold_secrets(hold_secrets):
+        command.append("--hold-secrets")
+    return command
+
+
+def _remove_job(location: platforms.SchedulerLocation, job: platforms.SchedulerJob) -> None:
+    """Unregister a job Bindery wrote, if its files are present.
+
+    Every uninstall step but the last may fail when the job is not running
+    (``schtasks /End``); the last one is what actually unregisters it.
+    """
+    if not any(path.exists() for path in location.files):
+        return
+    commands = list(job.uninstall)
+    for command in commands[:-1]:
+        subprocess.run(list(command), check=False, capture_output=True, timeout=15)
+    if commands:
+        _run_scheduler_command(commands[-1])
+    for path in location.files:
+        path.unlink(missing_ok=True)
 
 
 def _systemd_quote(value: str) -> str:
@@ -2466,23 +2740,41 @@ def _run_scheduler_command(command: list[str] | tuple[str, ...]) -> None:
 
 
 def install_scheduler(config, interval: int = 300, *, write: bool = False, emit: bool = True,
-                      hold_secrets: bool = False) -> SyncResult:
+                      hold_secrets: bool = False, mode: str = "timer") -> SyncResult:
+    """Register the timer (periodic `sync`) or the daemon (login-started `daemon`).
+
+    Installing one mode removes the other for the same vault (§4.5): both
+    would be serialised by the sync lock and stay correct, but the timer only
+    adds fetches once a daemon is watching.
+    """
     paths = paths_for(config)
     state = _load_state(paths)
     try:
+        if mode not in {"timer", "daemon"}:
+            raise SyncError("mode must be timer or daemon")
         if interval <= 0:
             raise SyncError("interval must be positive")
-        location = _scheduler_location(config)
-        arguments = _scheduler_command(config, hold_secrets=hold_secrets)
+        timer_location = _scheduler_location(config)
+        daemon_location = _daemon_location(config)
+        log_path = paths.root / ("daemon.log" if mode == "daemon" else "scheduler.log")
         try:
-            job = platforms.scheduler_job(location, arguments, interval, paths.root / "scheduler.log")
+            timer_job = platforms.scheduler_job(
+                timer_location, _scheduler_command(config, hold_secrets=hold_secrets), interval, paths.root / "scheduler.log")
+            daemon_job = platforms.daemon_job(
+                daemon_location, _daemon_command(config, hold_secrets=hold_secrets), paths.root / "daemon.log")
         except ValueError as exc:
             raise SyncError(str(exc)) from exc
+        location, job = (daemon_location, daemon_job) if mode == "daemon" else (timer_location, timer_job)
+        other_location, other_job = (timer_location, timer_job) if mode == "daemon" else (daemon_location, daemon_job)
         if not write:
             if emit:
                 print(job.preview, end="")
-            return SyncResult(0, _status_from_state(config, state), "would install scheduler")
+                if any(path.exists() for path in other_location.files):
+                    print(f"would remove {other_location.name}")
+            return SyncResult(0, _status_from_state(config, state), f"would install scheduler ({mode})")
         paths.root.mkdir(parents=True, exist_ok=True)
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        _remove_job(other_location, other_job)
         for path, content in zip(location.files, job.contents):
             path.parent.mkdir(parents=True, exist_ok=True)
             atomic_write(path, content)
@@ -2490,9 +2782,10 @@ def install_scheduler(config, interval: int = 300, *, write: bool = False, emit:
             subprocess.run(list(command), check=False, capture_output=True, timeout=15)
         for command in job.install:
             _run_scheduler_command(command)
-        state.update({"interval_seconds": interval, "scheduler": "installed"})
+        state.update({"interval_seconds": interval if mode == "timer" else None, "scheduler": "installed",
+                      "scheduler_mode": mode})
         _save_state(paths, state)
-        return SyncResult(0, _status_from_state(config, state), "scheduler installed")
+        return SyncResult(0, _status_from_state(config, state), f"scheduler installed ({mode})")
     except platforms.UnsupportedPlatform as exc:
         return SyncResult(2, _status_from_state(config), _short_error(exc))
     except (OSError, SyncError, subprocess.SubprocessError) as exc:
@@ -2511,11 +2804,14 @@ def uninstall_scheduler(config, *, write: bool = False, emit: bool = True) -> Sy
             return SyncResult(0, _status_from_state(config, state), "would uninstall scheduler")
         # The uninstall commands need no rendered job, only its name.
         job = platforms.scheduler_job(location, ["bindery"], 300, paths.root / "scheduler.log")
-        for command in job.uninstall:
-            _run_scheduler_command(command)
+        daemon_location = _daemon_location(config)
+        _remove_job(daemon_location, platforms.daemon_job(daemon_location, ["bindery"], paths.root / "daemon.log"))
+        if scheduler_mode(config) != "daemon" and (any(p.exists() for p in location.files) or not state.get("scheduler_mode")):
+            for command in job.uninstall:
+                _run_scheduler_command(command)
         for path in location.files:
             path.unlink(missing_ok=True)
-        state.update({"scheduler": "absent", "interval_seconds": None})
+        state.update({"scheduler": "absent", "interval_seconds": None, "scheduler_mode": None})
         _save_state(paths, state)
         return SyncResult(0, _status_from_state(config, state), "scheduler uninstalled")
     except platforms.UnsupportedPlatform as exc:

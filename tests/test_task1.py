@@ -27,6 +27,7 @@ def test_antigravity_gets_boundary_in_args_and_environment(tmp_path):
 
     assert entry["env"] == {
         "BINDERY_VAULT": str(vault),
+        "BINDERY_CLIENT": "antigravity",
         "BINDERY_INCLUDE": "work",
         "BINDERY_EXCLUDE": "private",
     }

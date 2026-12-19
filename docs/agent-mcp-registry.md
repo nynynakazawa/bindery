@@ -52,6 +52,13 @@
 
 このため、同じサーバーを複数のファイルに登録すると、これらのクライアントでは重複して見える可能性があります。
 
+### Bindery の実装（フェーズ D）
+
+この表は `src/bindery/clients_registry.py` に取り込みました。設定ファイルの場所と形式を公式で確認できたものは
+`bindery install <id> --write` で書き込み、YAML・独自形式・UI のみ・未確認のものは汎用 JSON を表示するだけにしています
+（推測した場所には書きません）。詳しくは [cross-platform-daemon-design.md §13.6](cross-platform-daemon-design.md) を参照してください。
+以下は取り込み前の差分の記録です。
+
 ### Bindery の現行実装との差分（参考）
 
 `src/bindery/cli.py` の `_client_targets` は現在 claude / antigravity / codex / vscode / cursor の5つです。調査結果に照らすと次の点が関係します。

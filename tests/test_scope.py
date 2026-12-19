@@ -298,7 +298,7 @@ def test_no_boundary_means_no_extra_environment(vault, tmp_path, monkeypatch):
     main(["install", "--write", "--vault", str(vault)])
 
     config = _json.loads((tmp_path / ".claude.json").read_text(encoding="utf-8"))
-    assert set(config["mcpServers"]["bindery"]["env"]) == {"BINDERY_VAULT"}
+    assert set(config["mcpServers"]["bindery"]["env"]) == {"BINDERY_VAULT", "BINDERY_CLIENT"}
 
 
 def test_the_environment_boundary_is_honoured_by_the_server(vault, tmp_path, monkeypatch):

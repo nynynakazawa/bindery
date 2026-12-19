@@ -1,0 +1,8 @@
+{
+  "merge_command": [
+    "python3", "/path/to/templates/merge/llm-merge.py",
+    "{base}", "{local}", "{remote}", "{output}", "{path}",
+    "--", "claude", "-p"
+  ],
+  "merge_timeout_seconds": 120
+}

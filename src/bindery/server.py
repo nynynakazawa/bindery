@@ -42,6 +42,7 @@ from .growth import (
     promotion_candidates,
     stale_notes,
 )
+from . import leases, permissions
 from .indexer import index_path, is_indexable, refresh_embeddings, reindex
 from .safeio import update_text
 from .sync import machine_label, sync_is_configured, sync_marker, sync_status, vault_lock
@@ -84,6 +85,73 @@ class MemoryServer:
         #: Bounded because a long session must not accumulate without limit.
         self._offered: dict[str, None] = {}
         self._sync_marker = sync_marker(self.config)
+        #: Which client launched this server: BINDERY_CLIENT, else a guess
+        #: from the parent process, else "unknown" (the "other" group).
+        self.client_id = permissions.resolve_client_id()
+        self._holder: leases.Holder | None = None
+        #: Notes this process holds a lease on, and when it last wrote each.
+        self._leased: dict[str, float] = {}
+        self._heartbeat: threading.Thread | None = None
+        self._stopping = threading.Event()
+
+    # ------------------------------------------------------------- leases
+
+    def _lease_holder(self) -> leases.Holder:
+        if self._holder is None:
+            self._holder = leases.holder_for(self.config, self.client_id)
+        return self._holder
+
+    def _take_lease(self, rel: str) -> str | None:
+        """Acquire or extend the lease on ``rel``; a refusal message if someone else has it."""
+        try:
+            leases.acquire(self.config, rel, self._lease_holder())
+        except leases.LeaseHeld as exc:
+            return (
+                f"lease_held: {rel} is being edited by {exc.lease['holder']} until "
+                f"{exc.lease['expires_at']}. Nothing was written; try again after that, "
+                "or write to a different note."
+            )
+        return None
+
+    def _start_heartbeat(self) -> None:
+        if self._heartbeat is not None:
+            return
+        self._heartbeat = threading.Thread(target=self._heartbeat_loop, name="bindery-lease-heartbeat", daemon=True)
+        self._heartbeat.start()
+
+    def _heartbeat_loop(self) -> None:
+        """Renew leases on notes written recently; let the rest go.
+
+        A lease is "this process is writing the note", so it is renewed only
+        while writes keep coming. Renewing for the whole session would lock
+        a note away from every other agent for hours after one write.
+        """
+        import time
+
+        while not self._stopping.wait(leases.HEARTBEAT_SECONDS):
+            try:
+                with self._lock:
+                    now = time.time()
+                    active = [p for p, at in self._leased.items() if now - at < leases.LEASE_SECONDS]
+                    idle = [p for p in self._leased if p not in active]
+                    for path in idle:
+                        leases.release(self.config, path, self._lease_holder())
+                        self._leased.pop(path, None)
+                    if active:
+                        kept = leases.renew(self.config, active, self._lease_holder())
+                        for path in set(active) - set(kept):
+                            self._leased.pop(path, None)
+            except Exception:
+                pass
+
+    def release_leases(self) -> None:
+        self._stopping.set()
+        if self._holder is not None:
+            try:
+                leases.release_all(self.config, self._holder)
+            except Exception:
+                pass
+        self._leased.clear()
 
     def _refresh_after_sync(self) -> None:
         """Follow a completed sync without restarting the MCP process."""
@@ -285,11 +353,23 @@ class MemoryServer:
             front.append("---")
             front.append("")
         body = "\n".join([*front, content]).rstrip() + "\n"
+        # The lease comes first: if another agent or a person is writing this
+        # note, nothing is written and the caller is told who and until when.
+        refused = self._take_lease(rel)
+        if refused:
+            return refused
+        import hashlib
+        import time
+
         # Locked even though this is a whole-file replace, so that it cannot
         # land in the middle of a concurrent read-modify-write of the same note.
         with vault_lock(self.config):
             target.parent.mkdir(parents=True, exist_ok=True)
             update_text(target, lambda _current: body, lock_dir=self.config.state_dir)
+        # Recorded so the sync can tell this write from a later direct edit.
+        leases.record_write(self.config, rel, self._lease_holder(), hashlib.sha256(body.encode("utf-8")).hexdigest())
+        self._leased[rel] = time.time()
+        self._start_heartbeat()
 
         self._index_written(rel)
         if args.get("pin"):
@@ -362,6 +442,17 @@ class MemoryServer:
             # header already ends in a blank line; body starts at the H1.
             return "\n".join(header) + body.lstrip("\n") + "\n"
 
+        # Appends never take a lease (§6.4): they are serialised by the file
+        # lock and merge cleanly, and a lease would make concurrent learners
+        # refuse each other. They do respect one: while somebody is
+        # rewriting this journal, the entry is refused rather than mixed in.
+        try:
+            leases.check(self.config, rel, self._lease_holder())
+        except leases.LeaseHeld as exc:
+            return (
+                f"lease_held: {rel} is being edited by {exc.lease['holder']} until "
+                f"{exc.lease['expires_at']}. Nothing was recorded; try again after that."
+            )
         with vault_lock(self.config):
             target.parent.mkdir(parents=True, exist_ok=True)
             update_text(target, append_entry, lock_dir=self.config.state_dir)
@@ -575,6 +666,12 @@ class MemoryServer:
         handler = getattr(self, f"tool_{name}", None)
         if handler is None:
             raise KeyError(name)
+        key = name.removeprefix("memory_")
+        # Enforced here, on every call, whatever the client shows or caches
+        # (§9). The file is re-read when it changes, so a toggle in the GUI
+        # applies from the next call without restarting anything.
+        if not permissions.allowed(self.config.state_dir, self.client_id, key):
+            return permissions.denial(key, self.client_id)
         with self._lock:
             self._refresh_after_sync()
             return handler(args)
@@ -648,8 +745,21 @@ def build_server(config: Config):
             # EOF on stdin is the only moment the server reliably knows the
             # session is over, and it is where automatic capture happens.
             memory.finalize_session()
+            memory.release_leases()
 
     mcp = MCPServer("bindery", version=__version__, lifespan=lifespan)
+    list_all_tools = mcp.list_tools
+
+    async def list_permitted_tools():
+        # A convenience for the model, not the enforcement: clients cache
+        # this list, so call_tool checks again on every call.
+        tools = await list_all_tools()
+        return [
+            tool for tool in tools
+            if permissions.allowed(config.state_dir, memory.client_id, tool.name.removeprefix("memory_"))
+        ]
+
+    mcp.list_tools = list_permitted_tools
 
     def _note_client(ctx: Context) -> None:
         """Label session records with whichever agent is on the other end.
@@ -772,6 +882,7 @@ def serve(config: Config) -> None:
             memory.finalize_session()
         except Exception:
             pass
+        memory.release_leases()
         os._exit(0)
 
     for name in ("SIGTERM", "SIGHUP"):
