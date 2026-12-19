@@ -261,6 +261,7 @@ def test_reinstall_inherits_each_boundary_until_its_cli_flag_is_set(config, home
             entry = json.loads(content)["mcpServers"]["bindery"]
         assert entry["env"] == {
             "BINDERY_VAULT": str(config.vault),
+            "BINDERY_CLIENT": client,
             "BINDERY_INCLUDE": ",".join(includes),
             "BINDERY_EXCLUDE": ",".join(excludes),
         }

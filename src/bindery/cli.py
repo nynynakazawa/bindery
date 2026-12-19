@@ -403,7 +403,34 @@ def cmd_status(args: argparse.Namespace) -> int:
     return 1 if problems else 0
 
 
+#: Where each JSON format keeps its servers (see clients_registry.FORMATS).
+_JSON_CONTAINERS = {
+    "mcpServers": "mcpServers",
+    "servers": "servers",
+    "copilot": "mcpServers",
+    "amp": "amp.mcpServers",
+    "context_servers": "context_servers",
+    "opencode": "mcp",
+}
+
+
+def _container(spec: dict) -> str:
+    return _JSON_CONTAINERS[spec["format"]]
+
+
+def _normalize_entry(fmt: str, entry: object) -> object:
+    """Read any format's entry back as {command, args, env}."""
+    if fmt != "opencode" or not isinstance(entry, dict):
+        return entry
+    command = entry.get("command")
+    if not isinstance(command, list) or not command:
+        return entry
+    return {"command": command[0], "args": list(command[1:]), "env": entry.get("environment", {})}
+
+
 def _registered_entry(spec: dict) -> dict | None:
+    if spec.get("path") is None or spec["format"] == "manual":
+        return None
     path = Path(spec["path"])
     try:
         raw = path.read_text(encoding="utf-8")
@@ -412,7 +439,7 @@ def _registered_entry(spec: dict) -> dict | None:
     if spec["format"] == "toml":
         entry = tomllib.loads(raw).get("mcp_servers", {}).get("bindery")
     else:
-        entry = json.loads(raw).get(spec["format"], {}).get("bindery")
+        entry = _normalize_entry(spec["format"], json.loads(raw).get(_container(spec), {}).get("bindery"))
     if entry is not None and not isinstance(entry, dict):
         raise ValueError("Invalid Bindery registration")
     return entry
@@ -519,7 +546,94 @@ def _connections() -> list[dict]:
     return sorted(found, key=lambda item: item["pid"])
 
 
+def _json_error(code: str, message: str, exit_code: int, **extra) -> int:
+    """The §12.1 failure shape: one JSON object on stdout, prose on stderr."""
+    print(json.dumps({"ok": False, "error": code, "message": message, **extra}, ensure_ascii=False))
+    print(f"bindery: {message}", file=sys.stderr)
+    return exit_code
+
+
+def cmd_clients_list(args: argparse.Namespace) -> int:
+    """`clients list --json` (§12.4): every registry client and its permissions."""
+    from . import clients_registry, permissions
+
+    config = _config_from(args)
+    detected = _detect_clients(extended=True)
+    clients = []
+    for client in clients_registry.REGISTRY:
+        clients.append({
+            "id": client.id,
+            "label": client.label,
+            "group": client.group,
+            "detected": client.id in detected,
+            "permissions": permissions.effective(config.state_dir, client.id),
+            "registrable": clients_registry.writable(client),
+            "verified": client.verified,
+        })
+    payload = {"clients": clients, "other": {"permissions": permissions.effective(config.state_dir, "other")}}
+    if getattr(args, "json", False):
+        print(json.dumps(payload, ensure_ascii=False))
+        return 0
+    for row in clients:
+        off = [key for key, on in row["permissions"].items() if not on]
+        mark = "*" if row["detected"] else " "
+        print(f"{mark} {row['id']:<24} {row['group']:<6} {('off: ' + ', '.join(off)) if off else 'all on'}")
+    return 0
+
+
+def cmd_clients_set(args: argparse.Namespace) -> int:
+    from . import permissions
+
+    config = _config_from(args)
+    value = args.value == "on"
+    try:
+        group = permissions.set_permission(config.state_dir, args.target, args.permission, value)
+    except permissions.PermissionError_ as exc:
+        code = "unknown_permission" if args.permission not in permissions.KEYS else "unknown_client"
+        return _json_error(code, str(exc), 2)
+    payload = {"ok": True, "id": group if group == permissions.OTHER else args.target,
+               "permission": args.permission, "value": value}
+    print(json.dumps(payload, ensure_ascii=False) if getattr(args, "json", False)
+          else f"{payload['id']}: {args.permission} {'on' if value else 'off'}")
+    return 0
+
+
+def cmd_notes(args: argparse.Namespace) -> int:
+    """`notes list|show|write` (§12.5); without an action, the dashboard payload."""
+    from . import leases, notes
+
+    action = getattr(args, "notes_action", None)
+    if action is None:
+        return cmd_dashboard(args)
+    config = _config_from(args)
+    try:
+        if action == "list":
+            payload = notes.list_notes(config)
+        elif action == "show":
+            payload = notes.show_note(config, args.path)
+        else:
+            raw = sys.stdin.buffer.read()
+            try:
+                content = raw.decode("utf-8")
+            except UnicodeDecodeError:
+                return _json_error("invalid_input", "the note on standard input is not UTF-8", 2)
+            payload = notes.write_note(config, args.path, content)
+    except leases.LeaseHeld as exc:
+        return _json_error("lease_held", str(exc), 3, lease=exc.lease)
+    except notes.NoteError as exc:
+        return _json_error(exc.code, str(exc), 2)
+    except OSError as exc:
+        return _json_error("io_error", f"{exc.__class__.__name__}: {exc}", 1)
+    print(json.dumps(payload, ensure_ascii=False))
+    return 0
+
+
 def cmd_clients(args: argparse.Namespace) -> int:
+    action = getattr(args, "clients_action", None)
+    if action == "list":
+        return cmd_clients_list(args)
+    if action == "set":
+        return cmd_clients_set(args)
     config = _config_from(args)
     targets = _client_targets(config, "user")
     clients = []
@@ -864,14 +978,22 @@ def _server_command() -> tuple[str, list[str]]:
     return sys.executable, ["-m", "bindery"]
 
 
-def _client_targets(config: Config, scope: str = "user", pinned_project: str | None = None) -> dict[str, dict]:
-    """Config payloads for every supported client, keyed by client id.
+def _client_targets(config: Config, scope: str = "user", pinned_project: str | None = None,
+                   *, extended: bool = False) -> dict[str, dict]:
+    """Config payloads for supported clients, keyed by client id.
+
+    Driven by ``clients_registry``. Without ``extended`` only the five core
+    clients (and Codex account homes) are returned: vault discovery reads
+    every target's file, and it should trust only files whose format Bindery
+    has always written. ``install`` and ``setup`` pass ``extended=True``.
 
     Scope matters and clients express it differently. Codex keeps MCP servers
     in one global ``config.toml``; Claude Code and Antigravity have both
     project and user scopes. User scope is the default so the memory works
     across projects, and project scope is opt-in where the client supports it.
     """
+    from . import clients_registry
+
     command, extra = _server_command()
     args = [*extra, "--vault", str(config.vault)]
     # The project is decided per session, from the directory the agent starts
@@ -880,80 +1002,49 @@ def _client_targets(config: Config, scope: str = "user", pinned_project: str | N
     # the user named it on the command line.
     if pinned_project is not None:
         args.extend(("--project", pinned_project))
-    claude_path = (
-        Path.cwd() / ".mcp.json" if scope == "project" else Path.home() / ".claude.json"
-    )
-    antigravity_path = (
-        Path.cwd() / ".agents" / "mcp_config.json"
-        if scope == "project"
-        else Path.home() / ".gemini" / "config" / "mcp_config.json"
-    )
-    base = _with_index_boundaries({
+    base = {
         "command": command, "launch_args": args, "vault": str(config.vault),
         "lock_dir": config.state_dir,
-    }, {"include": config.include, "exclude": config.exclude})
-    targets: dict[str, dict] = {
-        "claude": {
-            "label": "Claude Code (app, CLI, and VS Code extension)",
-            # All three read this same file, so one entry covers them.
-            "path": claude_path,
-            "scope": scope,
-            "format": "mcpServers",
-            **base,
-        },
-        "antigravity": {
-            "label": "Antigravity CLI",
-            # Antigravity keeps MCP servers in a standalone JSON profile.
-            "path": antigravity_path,
-            "scope": scope,
-            "format": "mcpServers",
-            **base,
-        },
-        "codex": {
-            "label": "Codex (CLI, IDE extension, app)",
-            # Codex reads MCP servers from one global file; there is no
-            # per-project equivalent to fall back to.
-            "path": Path.home() / ".codex" / "config.toml",
-            "scope": "user",
-            "format": "toml",
-            **base,
-        },
-        "vscode": {
-            # GitHub Copilot's agent mode, and anything else using VS Code's
-            # own MCP support. A different schema from Claude's: servers live
-            # under `servers` and each declares its transport.
-            "label": "VS Code (Copilot agent mode)",
-            "path": _vscode_mcp_path(),
-            "scope": "user",
-            "format": "servers",
-            **base,
-        },
-        "cursor": {
-            "label": "Cursor",
-            "path": Path.home() / ".cursor" / "mcp.json",
-            "scope": "user",
-            "format": "mcpServers",
-            **base,
-        },
     }
+    boundaries = {"include": config.include, "exclude": config.exclude}
+    targets: dict[str, dict] = {}
+    for client in clients_registry.REGISTRY:
+        if not (client.core or extended):
+            continue
+        fmt = client.format
+        target_scope = "user"
+        if fmt == "manual":
+            path = None
+        elif scope == "project" and client.project_path:
+            path, target_scope = Path.cwd() / client.project_path, "project"
+        else:
+            path = clients_registry.user_path(client)
+        if path is None:
+            fmt = "manual"
+        targets[client.id] = _with_index_boundaries({
+            **base, "client_id": client.id, "label": client.label, "path": path, "scope": target_scope,
+            "format": fmt, "group": client.group, "verified": client.verified, "note": client.note,
+        }, boundaries)
     for home in _codex_account_homes():
         # codex-multi gives each account its own CODEX_HOME, and a server
         # registered in ~/.codex is invisible from all of them. Skipping these
         # is how background Codex runs end up with no shared memory at all -
         # which is the one thing this project exists to provide.
-        targets[f"codex:{home.name}"] = {
-            "label": f"Codex account '{home.name}'",
-            "path": home / "config.toml",
-            "scope": "user",
-            "format": "toml",
-            **base,
-        }
+        targets[f"codex:{home.name}"] = _with_index_boundaries({
+            **base, "client_id": "codex", "label": f"Codex account '{home.name}'",
+            "path": home / "config.toml", "scope": "user", "format": "toml", "group": "major",
+            "verified": True, "note": "",
+        }, boundaries)
     return targets
 
 
 def _with_index_boundaries(spec: dict, boundaries: dict[str, list[str]]) -> dict:
     args = list(spec["launch_args"])
     env = {"BINDERY_VAULT": spec["vault"]}
+    if spec.get("client_id"):
+        # Lets the server tell which client launched it, for permissions,
+        # lease holders, and logs (§8, §12.2).
+        env["BINDERY_CLIENT"] = spec["client_id"]
     # Some clients only apply one of the two forms when starting the server.
     for name, prefixes in boundaries.items():
         for prefix in prefixes:
@@ -993,15 +1084,6 @@ def _inherit_index_boundaries(spec: dict, entry: object, inherit: set[str]) -> d
     return _with_index_boundaries(spec, boundaries)
 
 
-def _vscode_mcp_path() -> Path:
-    """Where VS Code keeps user-level MCP servers, per platform."""
-    if sys.platform == "darwin":
-        return Path.home() / "Library" / "Application Support" / "Code" / "User" / "mcp.json"
-    if sys.platform == "win32":  # pragma: no cover - not exercised on CI
-        return Path(os.environ.get("APPDATA", Path.home())) / "Code" / "User" / "mcp.json"
-    return Path.home() / ".config" / "Code" / "User" / "mcp.json"
-
-
 def _codex_account_homes() -> list[Path]:
     """Extra CODEX_HOME directories, as created by codex-multi.
 
@@ -1014,19 +1096,29 @@ def _codex_account_homes() -> list[Path]:
     return sorted(child for child in root.iterdir() if child.is_dir())
 
 
-def _detect_clients() -> set[str]:
+_CORE_IDS = {"claude", "antigravity", "codex", "vscode", "cursor"}
+
+
+def _detect_clients(*, extended: bool = False) -> set[str]:
     """Which agents look installed. Absence is a hint, never a blocker."""
+    from . import clients_registry
+
     found: set[str] = set()
-    if shutil.which("claude") or (Path.home() / ".claude").exists():
-        found.add("claude")
-    if shutil.which("agy") or (Path.home() / ".gemini" / "antigravity-cli").exists():
-        found.add("antigravity")
-    if shutil.which("codex") or (Path.home() / ".codex").exists():
-        found.add("codex")
-    if _vscode_mcp_path().parent.is_dir():
-        found.add("vscode")
-    if (Path.home() / ".cursor").is_dir():
-        found.add("cursor")
+    for client in clients_registry.REGISTRY:
+        if not (client.core or extended):
+            continue
+        if any(shutil.which(name) for name in client.executables):
+            found.add(client.id)
+            continue
+        for marker in client.markers:
+            if marker == "@parent":
+                path = clients_registry.user_path(client)
+                present = path is not None and path.parent.is_dir()
+            else:
+                present = clients_registry.expand(marker).exists()
+            if present:
+                found.add(client.id)
+                break
     for home in _codex_account_homes():
         found.add(f"codex:{home.name}")
     return found
@@ -1039,14 +1131,26 @@ def _entry_for(spec: dict) -> dict:
         "args": spec["args"],
         "env": spec["env"],
     }
-    if spec["format"] == "servers":
+    fmt = spec["format"]
+    if fmt == "servers":
         # VS Code requires the transport to be named explicitly.
         return {"type": "stdio", **entry}
+    if fmt == "copilot":
+        return {"type": "local", **entry, "tools": ["*"]}
+    if fmt == "opencode":
+        return {"type": "local", "command": [spec["command"], *spec["args"]],
+                "environment": spec["env"], "enabled": True}
     return entry
 
 
 def _render_json(spec: dict) -> str:
-    return json.dumps({spec["format"]: {"bindery": _entry_for(spec)}}, ensure_ascii=False, indent=2)
+    if spec["format"] == "manual":
+        # The shape most clients accept (docs/agent-mcp-registry.md).
+        generic = {"mcpServers": {"bindery": {"command": spec["command"], "args": spec["args"], "env": spec["env"]}}}
+        note = f"\n# {spec['note']}" if spec.get("note") else ""
+        unverified = "" if spec.get("verified", True) else "\n# Registration details for this client are unverified."
+        return json.dumps(generic, ensure_ascii=False, indent=2) + note + unverified
+    return json.dumps({_container(spec): {"bindery": _entry_for(spec)}}, ensure_ascii=False, indent=2)
 
 
 def _render_claude(spec: dict) -> str:
@@ -1094,13 +1198,14 @@ def _write_json(spec: dict, inherit: set[str]) -> tuple[str, dict]:
                 raise ConfigWriteError(f"{path} is not valid JSON - left untouched.") from exc
             if not isinstance(existing, dict):
                 raise ConfigWriteError(f"{path} is not a JSON object - left untouched.")
-        servers = existing.setdefault(spec["format"], {})
+        servers = existing.setdefault(_container(spec), {})
         if not isinstance(servers, dict):
             raise ConfigWriteError(
-                f"{path} has a non-object {spec['format']!r} - left untouched."
+                f"{path} has a non-object {_container(spec)!r} - left untouched."
             )
         replaced = "bindery" in servers
-        applied = _inherit_index_boundaries(spec, servers.get("bindery"), inherit)
+        applied = _inherit_index_boundaries(
+            spec, _normalize_entry(spec["format"], servers.get("bindery")), inherit)
         servers["bindery"] = _entry_for(applied)
         return json.dumps(existing, ensure_ascii=False, indent=2) + "\n"
 
@@ -1119,6 +1224,11 @@ def _write_claude(spec: dict) -> str:
 
 def _write_target(spec: dict, inherit: set[str]) -> tuple[str, dict]:
     """Apply one client's configuration, in whatever format it uses."""
+    if spec["format"] == "manual":
+        raise ConfigWriteError(
+            f"{spec['label']} cannot be registered automatically"
+            + (f": {spec['note']}" if spec.get("note") else "") + " - add the JSON above by hand."
+        )
     return _write_codex(spec, inherit) if spec["format"] == "toml" else _write_json(spec, inherit)
 
 
@@ -1379,13 +1489,14 @@ def cmd_install(args: argparse.Namespace) -> int:
     """
     config = _config_from(args)
     scope = "project" if getattr(args, "local", False) else "user"
-    targets = _client_targets(config, scope, pinned_project=getattr(args, "project", None))
+    targets = _client_targets(config, scope, pinned_project=getattr(args, "project", None), extended=True)
     if args.client and args.client not in targets:
         print(f"Unknown client {args.client!r}. Known: {', '.join(sorted(targets))}", file=sys.stderr)
         return 2
     chosen = [args.client] if args.client else sorted(targets)
-    detected = _detect_clients()
+    detected = _detect_clients(extended=True)
     failed = False
+    needs_hand = False
     inherit = {name for name in ("include", "exclude") if getattr(args, name, None) is None}
 
     for index, client in enumerate(chosen):
@@ -1396,7 +1507,16 @@ def cmd_install(args: argparse.Namespace) -> int:
             # Writing a config for an agent that is not installed leaves
             # litter for something the user may never run. Naming the client
             # explicitly still forces it, for installing ahead of the agent.
-            print(f"# {spec['label']} - not installed on this machine, skipped")
+            # Only the core clients are listed, so the output stays readable
+            # with dozens of registry entries.
+            if spec.get("client_id") in _CORE_IDS:
+                print(f"# {spec['label']} - not installed on this machine, skipped")
+            continue
+        if spec["format"] == "manual":
+            print(f"# {spec['label']} - cannot be written automatically; add this by hand")
+            print()
+            print(_render_target(spec))
+            needs_hand = needs_hand or (args.write and bool(args.client))
             continue
         print(f"# {spec['label']} - {spec['scope']} scope - {spec['path']}")
         print()
@@ -1421,7 +1541,7 @@ def cmd_install(args: argparse.Namespace) -> int:
     print("#")
     print("# Or do the whole thing at once:")
     print("#   bindery setup --write")
-    return 1 if failed else 0
+    return 1 if failed else (2 if needs_hand else 0)
 
 
 def cmd_setup(args: argparse.Namespace) -> int:
@@ -1474,8 +1594,8 @@ def cmd_setup(args: argparse.Namespace) -> int:
 
     print(f"\n[4/{steps}] MCP server configuration")
     targets = _client_targets(config, "project" if args.local else "user",
-                              pinned_project=getattr(args, "project", None))
-    detected = _detect_clients()
+                              pinned_project=getattr(args, "project", None), extended=True)
+    detected = _detect_clients(extended=True)
     config_failed = False
     for client in sorted(targets):
         spec = targets[client]
@@ -1483,7 +1603,11 @@ def cmd_setup(args: argparse.Namespace) -> int:
             # Creating a config file for an agent that is not installed leaves
             # litter in a home directory for something the user may never use.
             # Naming the client explicitly still forces it.
-            print(f"  {spec['label']}: not installed - skipped")
+            if spec.get("client_id") in _CORE_IDS:
+                print(f"  {spec['label']}: not installed - skipped")
+            continue
+        if spec["format"] == "manual":
+            print(f"  {spec['label']}: add by hand - see `bindery install {client}`")
             continue
         if args.write:
             try:
@@ -1647,6 +1771,20 @@ def build_parser() -> argparse.ArgumentParser:
         _add_common(dashboard_parser, suppress_defaults=True)
         _add_project(dashboard_parser, suppress_defaults=True)
         dashboard_parser.add_argument("--json", action="store_true", help="Emit the Bindery.app JSON contract.")
+        if name == "notes":
+            notes_sub = dashboard_parser.add_subparsers(dest="notes_action")
+            for action, action_help in (("list", "List notes with title, tags, index counts, and leases."),
+                                        ("show", "Show one note in full."),
+                                        ("write", "Write a note from standard input (UTF-8), under a lease.")):
+                notes_parser = notes_sub.add_parser(action, help=action_help)
+                _add_common(notes_parser, suppress_defaults=True)
+                _add_project(notes_parser, suppress_defaults=True)
+                notes_parser.add_argument("--json", action="store_true", help="Emit JSON (§12.5).")
+                if action != "list":
+                    notes_parser.add_argument("path", help="Vault-relative path, e.g. project/decision.md")
+                notes_parser.set_defaults(func=cmd_notes)
+            dashboard_parser.set_defaults(func=cmd_notes)
+            continue
         if name == "read":
             dashboard_parser.add_argument("path")
         if name in {"recent", "ranking"}:
@@ -1663,6 +1801,18 @@ def build_parser() -> argparse.ArgumentParser:
     _add_common(p_clients, suppress_defaults=True)
     _add_project(p_clients, suppress_defaults=True)
     p_clients.add_argument("--json", action="store_true", help="Emit the Bindery.app JSON contract.")
+    clients_sub = p_clients.add_subparsers(dest="clients_action")
+    p_clients_list = clients_sub.add_parser("list", help="Every known client, its group, and its permissions.")
+    _add_common(p_clients_list, suppress_defaults=True)
+    p_clients_list.add_argument("--json", action="store_true")
+    p_clients_list.set_defaults(func=cmd_clients)
+    p_clients_set = clients_sub.add_parser("set", help="Turn one permission on or off for a client or for 'other'.")
+    _add_common(p_clients_set, suppress_defaults=True)
+    p_clients_set.add_argument("target", help="A client id, or 'other' for the その他のAI group.")
+    p_clients_set.add_argument("permission", help="search, read, write, learn, review, links, reindex, or status.")
+    p_clients_set.add_argument("value", choices=("on", "off"))
+    p_clients_set.add_argument("--json", action="store_true")
+    p_clients_set.set_defaults(func=cmd_clients)
     p_clients.set_defaults(func=cmd_clients)
 
     p_review = sub.add_parser("review", help="Show how the memory is growing and what needs attention.")

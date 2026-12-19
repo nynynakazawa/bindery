@@ -202,6 +202,17 @@ def acquire(config, path: str, holder: Holder, *, seconds: int = LEASE_SECONDS,
         return dict(entry)
 
 
+def check(config, path: str, holder: Holder, *, now: _dt.datetime | None = None) -> None:
+    """Raise LeaseHeld if someone other than ``holder`` holds ``path``; take nothing."""
+    now = now or _utcnow()
+    local = local_leases(config, now=now).get(path)
+    if local is not None and local.get("owner") != holder.owner:
+        raise LeaseHeld(path, local)
+    remote = remote_leases(config, now=now).get(path)
+    if remote is not None:
+        raise LeaseHeld(path, remote)
+
+
 def record_write(config, path: str, holder: Holder, sha256: str) -> None:
     """Remember what the holder last wrote, so a different hash means a direct edit."""
     with _locked(config):
