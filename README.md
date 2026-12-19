@@ -419,6 +419,12 @@ bindery install [claude|codex] [--write]
 bindery prompt [--write] [--global]
 bindery status --json             # one JSON object for Bindery.app
 bindery clients --json            # detected clients and live connections
+bindery clients list --json       # every known client and its permissions
+bindery clients set codex write off --json   # turn one tool off for one client (or "other")
+bindery notes list|show <path>|write <path> --json   # read and write notes (write: stdin)
+bindery daemon [--json]           # keep the vault in sync in the foreground
+bindery sync --now [--wait]       # sync now (asks the daemon if one is running)
+bindery sync install --mode daemon --write   # start the daemon at login instead of a timer
 bindery sync init --remote <URL>  # preview an encrypted remote
 bindery sync init --remote <URL> --write
 bindery sync                      # one encrypted sync run
@@ -471,7 +477,11 @@ directory. `--key-store keychain` or `--key-store file` selects one explicitly.
 The selected store is recorded as `key_store` in sync state and status; the key
 itself is never written to state JSON. `sync pair --remote-key-store` selects
 the store requested on the peer, including when the peer runs `accept-key` from
-a scheduler or an SSH session.
+a scheduler or an SSH session. Only macOS uses a key store. On Linux and
+Windows, `auto` keeps the key in a file in the state directory; on Windows
+`0600` has no effect, so the file is as private as the user profile's access
+control makes it. `sync status --json` reports what protects the key as
+`key_protection`.
 
 File storage is on the same device as the plaintext Vault. The protected target
 does not change: the remote and its backups remain the data that the encryption
@@ -502,6 +512,18 @@ boundary, sync stops and names the path. Remove it deliberately after checking
 that the deletion should propagate to every machine; Bindery never silently
 untracks it.
 
+To behave the same on macOS, Linux and Windows, what goes to the remote has one
+form. Markdown line endings are compared and sent as LF, so a Windows editor
+saving a note with CRLF is neither a change nor a conflict, and the note on
+disk is not rewritten; files written by sync use LF. A file name that is not
+NFC (for example, copied from an old HFS+ volume) is renamed to NFC when no
+file already has that name and listed in `normalized_paths`; when one does,
+sync stops and names both. Two paths that differ only in case also stop the
+sync. Names Windows cannot hold, such as `a:b.md` or `con.md`, are listed in
+`unportable_paths`; a Windows machine neither writes nor deletes them and
+keeps them in the shared manifest. A POSIX file name containing `\` is not
+synced and is listed in `skipped_paths`.
+
 This protects note contents and path names in the remote and in transit from a
 remote observer or a tampered remote. It does not protect a machine that has
 both the plaintext Vault and the key. Git still reveals commit count and order,
@@ -521,8 +543,10 @@ rescans up to three times in one run. Encryption counts are tracked per key ID
 and increment only for actual encryption calls.
 
 The scheduler is opt-in and defaults to a dry run. `sync install --write`
-creates a user LaunchAgent on macOS or a systemd user service and timer on
-Linux. Use `sync install --write --hold-secrets` or set
+creates a user LaunchAgent on macOS, a systemd user service and timer on
+Linux, or a Task Scheduler task `Bindery\Sync-<key>` on Windows (runs while
+the user is logged on, through `pythonw.exe` so no console window opens).
+Windows refuses paths containing `%`, which Task Scheduler would expand. Use `sync install --write --hold-secrets` or set
 `BINDERY_SYNC_HOLD_SECRETS=1` at installation to enable holding in scheduled runs.
 Before creating a new key, `sync rekey --write` fetches and completes a
 normal sync, including merge, apply, and push. It checks that local and remote
@@ -534,6 +558,111 @@ Rekeying requires pairing every machine again. Old Git objects can remain readab
 unreachable objects, and backups. Removing them requires a separate remote
 maintenance step such as `git reflog expire --expire=now --all && git gc
 --prune=now`; remote backups must be removed separately.
+
+## Sync daemon
+
+`bindery daemon` keeps one vault in sync while it runs, replacing the periodic
+timer:
+
+- it watches the vault and syncs 2 seconds after edits stop (at most 10 seconds
+  after the first one, even while an agent keeps writing);
+- every 30-60 seconds it asks the remote for its latest commit with
+  `git ls-remote`, which transfers no notes, and syncs when it changed;
+- every 30 minutes it runs a full sync regardless.
+
+Only one daemon runs per vault; a second one exits with status 3. With
+`--json` it prints one JSON event per line and stops when its standard input
+closes, which is how Bindery.app runs it. `bindery sync status --json` reports
+it under `daemon`.
+
+To start it at login and restart it if it fails, install it instead of the
+timer (this removes the timer for the same vault, and the reverse):
+
+```bash
+bindery sync install --mode daemon --write    # launchd / systemd user service / Task Scheduler
+```
+
+`bindery sync --now` asks a running daemon to sync and returns at once
+(`--wait` waits for the result); without a daemon it syncs in place.
+
+### Agent Stop hooks
+
+Optional: syncing right after each agent turn, without waiting for the file
+watcher. Copy the snippets from [`templates/hooks/`](templates/hooks/):
+
+- Claude Code: merge `claude-code-settings.json` into `~/.claude/settings.json`.
+  It runs `bindery hook claude` when a turn ends.
+- Codex: add `notify = ["bindery", "hook", "codex"]` from `codex-config.toml`
+  to `~/.codex/config.toml`. Codex allows one `notify`; if you have one, call
+  `bindery hook codex` from it.
+
+`bindery hook` ignores the arguments the agent adds, never reads stdin, and
+always exits 0, so a sync problem can never stop an agent from finishing.
+
+### Leases: who is writing a note
+
+When an agent writes a note with `memory_write`, it takes a ten-minute lease
+on it, renewed while it keeps writing. Another agent - on this machine or, after
+the next sync, on another one - is told `lease_held` with the holder and expiry
+instead of overwriting it. `memory_learn` never takes a lease, so agents can
+record to the same journal at once. If a note is edited directly (an editor, a
+tool that bypasses Bindery) while someone else holds its lease, the edit stays
+on disk but is not sent until the lease ends; `sync status` lists it in
+`lease_deferred_paths`.
+
+### Automatic merging
+
+When two machines changed the same note, Bindery first tries a three-way merge
+(`git merge-file`) against the version both last agreed on. Edits to different
+parts of the note merge without a conflict copy. What overlaps is kept as two
+versions, as before.
+
+Optionally, a command of your choice can then merge what is left. Put it in
+`<state-dir>/settings.json` (default `~/.bindery/settings.json`) as an argv
+array; `{base}`, `{local}`, `{remote}`, `{output}` and `{path}` are replaced,
+and no shell is involved:
+
+```json
+{"merge_command": ["python3", "/path/to/templates/merge/llm-merge.py",
+                   "{base}", "{local}", "{remote}", "{output}", "{path}", "--", "claude", "-p"],
+ "merge_timeout_seconds": 120}
+```
+
+[`templates/merge/llm-merge.py`](templates/merge/llm-merge.py) turns any LLM
+CLI (`claude -p`, `codex exec`, `gemini -p`, `ollama run <model>`) into a merge
+command. **The full text of both versions is passed to that command**, and to
+its service if it is a cloud model. The result is used only if it has no
+conflict markers, keeps the front matter intact, is not empty or oversized, and
+adds no secret-like text; otherwise both versions stay and the failure is listed
+in `merge_failures`. Notes with secret-like content are never merged
+automatically. If the command reports that it needs to log in again, Bindery
+shows `merge_auth_required` and stops calling it for an hour or until the
+setting changes.
+
+### Clients and permissions
+
+`bindery install` knows the MCP clients listed in
+[docs/agent-mcp-registry.md](docs/agent-mcp-registry.md): Claude Code and
+Desktop, Codex, Antigravity, Gemini CLI, Cursor, VS Code, Copilot CLI, Devin,
+Kiro, Junie, Qwen Code, Amp, Warp, Zed, and more. `bindery install <id> --write`
+writes that client's file in its own format; clients whose configuration Bindery
+cannot write safely (YAML files, settings only in the app, or details that could
+not be confirmed) get the JSON to paste instead. Every registration sets
+`BINDERY_CLIENT=<id>` so the server knows who is calling.
+
+Each tool (`search read write learn review links reindex status`) can be turned
+off per client. Clients outside the major ones share one setting, "other",
+which also applies to callers that do not identify themselves:
+
+```bash
+bindery clients list --json
+bindery clients set codex write off --json
+bindery clients set other learn off --json
+```
+
+The server refuses a turned-off tool on every call, takes effect without a
+restart, and also hides it from the tool list. Settings live in
+`<state-dir>/permissions.json` and are not synced.
 
 ## Configuration
 

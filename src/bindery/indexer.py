@@ -370,7 +370,7 @@ def iter_markdown(config: Config):
         if real_path is None or real_path in seen:
             continue
         seen.add(real_path)
-        rel = str(real_path.relative_to(config.vault.resolve()))
+        rel = real_path.relative_to(config.vault.resolve()).as_posix()
         if not is_indexable(rel, include=config.include, exclude=config.exclude):
             continue
         yield real_path
@@ -476,7 +476,7 @@ def index_path(config: Config, store: Store, path: Path, *, force: bool = False)
     if path is None:
         return report
     try:
-        rel = str(path.relative_to(config.vault.resolve()))
+        rel = path.relative_to(config.vault.resolve()).as_posix()
     except ValueError:
         return report
     if not is_indexable(rel, include=config.include, exclude=config.exclude):
@@ -519,7 +519,7 @@ def reindex(config: Config, store: Store, *, force: bool = False) -> IndexReport
     known = store.note_fingerprints()
     seen: set[str] = set()
     for path in iter_markdown(config):
-        rel = str(path.relative_to(config.vault))
+        rel = path.relative_to(config.vault).as_posix()
         seen.add(rel)
         report.scanned += 1
         previous = known.get(rel)

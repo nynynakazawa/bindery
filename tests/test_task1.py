@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import tomllib
 
-from bindery.cli import _client_targets, main
+from bindery.cli import _client_targets, _render_codex, main
 from bindery.config import Config
 from bindery.indexer import reindex
 from bindery.store import Store
@@ -27,6 +27,7 @@ def test_antigravity_gets_boundary_in_args_and_environment(tmp_path):
 
     assert entry["env"] == {
         "BINDERY_VAULT": str(vault),
+        "BINDERY_CLIENT": "antigravity",
         "BINDERY_INCLUDE": "work",
         "BINDERY_EXCLUDE": "private",
     }
@@ -38,21 +39,17 @@ def test_antigravity_gets_boundary_in_args_and_environment(tmp_path):
     assert args[args.index("--exclude") + 1] == "private"
 
 
-def test_codex_toml_escapes_path_characters(tmp_path, monkeypatch):
-    home = tmp_path / "home"
-    home.mkdir()
-    monkeypatch.setattr("pathlib.Path.home", lambda: home)
-    vault = tmp_path / 'vault"slash\\line\nend'
-    vault.mkdir()
-    state = tmp_path / "state"
+def test_codex_toml_escapes_path_characters():
+    # Exercise characters that a Windows filesystem cannot store in a name.
+    vault = '/vault"slash\\line\nend'
+    entry = {
+        "command": "bindery",
+        "args": ["--vault", vault, "serve"],
+        "env": {"BINDERY_VAULT": vault},
+    }
 
-    assert main([
-        "install", "codex", "--write", "--no-semantic",
-        "--vault", str(vault), "--state-dir", str(state),
-    ]) == 0
-    payload = tomllib.loads((home / ".codex" / "config.toml").read_text())
-    args = payload["mcp_servers"]["bindery"]["args"]
-    assert args[args.index("--vault") + 1] == str(vault)
+    payload = tomllib.loads(_render_codex(entry))
+    assert payload["mcp_servers"]["bindery"] == entry
 
 
 def test_status_does_not_create_index_without_vault(tmp_path, monkeypatch, capsys):

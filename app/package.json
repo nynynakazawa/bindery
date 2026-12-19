@@ -5,13 +5,16 @@
   "private": true,
   "description": "Desktop dashboard for Bindery, the shared memory for coding agents.",
   "license": "Apache-2.0",
+  "author": "Bindery contributors <nynynakazawa@gmail.com>",
+  "homepage": "https://github.com/nynynakazawa/bindery",
+  "desktopName": "io.github.nynynakazawa.bindery.desktop",
   "main": "dist-electron/main.js",
   "scripts": {
     "dev": "vite",
     "build": "tsc -p tsconfig.json --noEmit && vite build && tsc -p tsconfig.electron.json && vite build --config vite.preload.config.mts",
     "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.electron.json --noEmit",
     "test": "vitest run",
-    "dist": "npm run build && electron-builder --mac dmg --arm64"
+    "dist": "npm run build && electron-builder"
   },
   "build": {
     "appId": "io.github.nynynakazawa.bindery",
@@ -22,6 +25,8 @@
       "dist-electron/**/*",
       "!dist-electron/**/*.test.js",
       "build-assets/tray*.png",
+      "build-assets/icon.png",
+      "build-assets/icon.ico",
       "src/copy/*.json",
       "package.json"
     ],
@@ -65,6 +70,20 @@
     "directories": {
       "output": "release",
       "buildResources": "build-assets"
+    },
+    "win": {
+      "target": "nsis",
+      "icon": "build-assets/icon.ico"
+    },
+    "linux": {
+      "target": [
+        "AppImage",
+        "deb"
+      ],
+      "icon": "build-assets/icon.png",
+      "category": "Development",
+      "maintainer": "Bindery contributors <nynynakazawa@gmail.com>",
+      "syncDesktopName": true
     }
   },
   "dependencies": {

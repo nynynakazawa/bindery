@@ -7,6 +7,7 @@ import type { BinderySnapshot, CommandResult } from "../types";
 import { clientLabels, formatSyncState, syncAttentionCount } from "../lib/presentation";
 import type { NoteLocation } from "../lib/noteLinks";
 import { dateTime, LoadingRows, Panel, Problem, relativeTime, SyncIndicator, unavailable } from "./DashboardParts";
+import { ClientPermissionsView } from "./ClientPermissionsView";
 import { StatusDot } from "./StatusDot";
 
 type RunAction = (action: () => Promise<CommandResult | void>) => Promise<void>;
@@ -35,6 +36,7 @@ export function ConnectionsView({ snapshot, register, registerError, refresh, ru
     {registeredVaults.size > 1 && <div className="notice warning" role="status">{t("clients.mismatch")}</div>}
     {registerError && <Problem title={t("clients.registerError")} detail={registerError} retry={register} />}
     {clients?.error && <Problem title={t("overview.clientsError")} detail={clients.error} retry={refresh} />}
+    <ClientPermissionsView />
     {ids.map(([id, fallback]) => {
       const client = clients?.clients.find((entry) => entry.id === id);
       const processes = clients?.connections.filter((entry) => entry.client === id) ?? [];
@@ -93,6 +95,7 @@ export function SyncView({ snapshot, syncing, error, retry, refresh, goSettings,
   return <div className="section-stack">
     <Panel className="sync-summary">
       <div className="sync-summary-line"><SyncIndicator sync={sync} running={syncing} /><span>{t("sync.lastSuccess")} <b className="mono">{dateTime(sync.last_success)}</b></span></div>
+      {snapshot.daemon && <span role="status">{t(`daemon.${snapshot.daemon.status}`)}{snapshot.daemon.pid != null && <span className="meta mono"> · PID {snapshot.daemon.pid}</span>}</span>}
       {sync.blocked_reason && <div className="blocked-reason"><strong>{t("sync.blockedReason")}</strong><span>{sync.blocked_reason}</span></div>}
       {syncing && <LinearProgress sx={{ height: 2 }} />}
     </Panel>

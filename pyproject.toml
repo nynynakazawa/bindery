@@ -32,6 +32,10 @@ dependencies = [
   "fastembed>=0.4",
   "sqlite-vec>=0.1.6,<0.2",
   "cryptography>=43",
+  # The daemon's file watcher (design doc §11): one API over FSEvents,
+  # inotify and ReadDirectoryChangesW, with wheels for all three OSes.
+  # Without it the daemon falls back to polling, so it is not load-bearing.
+  "watchfiles>=0.21",
 ]
 
 [project.optional-dependencies]

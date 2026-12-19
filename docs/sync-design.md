@@ -73,8 +73,10 @@ manifest の `generation` は増加し、`previous_hash` は直前の manifest �
 macOS で `security` コマンドを使い、service `bindery-sync` と sync ID を Keychain の account にします。
 `security -i` が `-25308` または `User interaction is not allowed` で失敗したときだけ、state dir 内の
 0700 ディレクトリにある 0600 ファイルへ切り替えます。それ以外の Keychain エラーは停止します。
-state の `key_store` に実際の保管先を記録し、読み出しはその値に固定します。macOS 以外は `auto` でも
-state dir のファイルを使います。`sync pair --remote-key-store` は相手機の `accept-key` に保管先を
+state の `key_store` に実際の保管先を記録し、読み出しはその値に固定します。macOS 以外
+（Linux、Windows）は `auto` でも state dir のファイルを使います。Windows では `chmod` が読み取り専用
+属性しか変えないため、ファイルはユーザープロファイルの ACL で守られます。`sync status` の
+`key_protection` が実際の保護を示します。`sync pair --remote-key-store` は相手機の `accept-key` に保管先を
 渡します。scheduler と SSH セッションは state に記録した保管先を使います。
 
 鍵は Git、Vault、ログ、state JSON、プロセス引数に書きません。`sync pair <ssh-host>` は
@@ -86,7 +88,13 @@ state dir のファイルを使います。`sync pair --remote-key-store` は相
 
 1. Vault を走査し、シンボリックリンク、境界外、`.obsidian/workspace*.json`、`.obsidian/cache`、
    `.DS_Store`、`.trash`、`*.tmp`、索引の exclude 対象を除外する。
-2. `.md` を UTF-8 として読み、`redact.contains_secret` で検査する。秘密情報らしき内容を
+   走査の前に、Vault ロック下で NFC でないファイル名を NFC に改名する（同名の NFC ファイルが
+   あるときは改名せず、走査が両方の名前を示して `blocked` にする）。NFC 名で同じファイルに届く
+   ファイルシステムでは改名しない。POSIX でファイル名に `\` を含むものは `skipped_paths` に記録して
+   除外する。
+2. `.md` の CRLF を LF にした内容をハッシュ、サイズ、暗号化の対象にする（手元のファイルは書き換えない）。
+   旧版が CRLF で送った版も、比較と適用の前に LF にする。`.md` を UTF-8 として読み、
+   `redact.contains_secret` で検査する。秘密情報らしき内容を
    検出したノートも既定で同期する。リモートには暗号文を保存し、ペアリングした端末の Vault には
    平文で届く。短い値や未知の形式は検出できない。
 3. Git remote を fetch し、manifest の認証、世代、ハッシュ連鎖、object の SHA-256 とサイズを検証する。
@@ -97,7 +105,9 @@ state dir のファイルを使います。`sync pair --remote-key-store` は相
    同じ計画でそのパスを更新する場合は、既存内容をそのコピーの `.conflict-<sha12>.md` に退避する。
    Markdown 以外の内容競合は停止する。
 5. 全書き込み先を検証する。絶対パス、`..`、NUL、`.git`、Vault 外へ出る親 symlink、NFC と casefold
-   で衝突するパス、ファイルとディレクトリの衝突があれば、Vault を変更しない。
+   で衝突するパス、ファイルとディレクトリの衝突があれば、Vault を変更しない。Windows では、Windows で
+   作れない名前（`< > : " | ? *`、制御文字、末尾の空白・ピリオド、`CON` などの予約名）を境界外と同じく
+   書きも削除もせず、リモートの版を manifest に残す。どの OS でもそのパスを `unportable_paths` に記録する。
 6. 計画を state に保存する。計画は平文本文を持たず、書き込む暗号化 object の参照とハッシュを持つ。
    Vault ロック下で各ファイルの現在 SHA-256 が期待値と一致する場合だけ atomic write する。途中で一つでも
    不一致なら、その時点までの書き込みを残し、commit、push、base 更新をせず計画を破棄して同じ実行内で
@@ -121,6 +131,10 @@ Vault への通常の書き込みも同じ Vault ロックを、Vault ロック�
 | `index: ok` | Vault の変更を索引へ反映した | 0 |
 | `index: error` | Git は完了したが索引更新に失敗した | 1 |
 | `index: skipped` | embedding backend がないなど、Git 後に省略した | 0 |
+
+`sync status --json` には、Windows で作れないパス `unportable_paths`（件数 `unportable_count`）、
+直近の同期で NFC に改名した `normalized_paths`、同期できない名前 `skipped_paths`
+（件数 `skipped_count`）も含めます。
 
 `sync status --json` と `sync --json` の状態には、検出した現存ノートの Vault 相対パスを
 `secret_paths`、件数を `secret_count` として記録します。リモート側での検出は

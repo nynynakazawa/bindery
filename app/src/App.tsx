@@ -58,26 +58,42 @@ export default function App() {
   const scrollArea = useRef<HTMLDivElement>(null);
   const lastSync = useRef<string | undefined>(undefined);
   const focusSearch = useRef(false);
+  const editorState = useRef({ dirty: false, busy: false });
   const snapshotData = snapshot.data;
   const sync = snapshotData?.sync;
   const syncing = syncBusy || Boolean(snapshotData?.syncing);
   const syncState = syncPresentation(sync, false);
   const location = history.entries[history.position];
 
-  const closeNote = useCallback(() => setHistory(emptyHistory), []);
+  const onEditorState = useCallback((dirty: boolean, busy: boolean) => { editorState.current = { dirty, busy }; }, []);
+  const canLeave = useCallback(() => {
+    const { dirty, busy } = editorState.current;
+    return !busy && (!dirty || window.confirm(t("note.discard")));
+  }, []);
+  const closeNote = useCallback(() => {
+    if (canLeave()) setHistory(emptyHistory);
+  }, [canLeave]);
   const openNote = useCallback((note: NoteLocation) => {
+    if (location?.path !== note.path && !canLeave()) return;
     setHistory(({ entries, position }) => {
       const current = entries[position];
       if (current?.path === note.path && current.heading === note.heading) return { entries, position };
       return { entries: [...entries.slice(0, position + 1), note], position: position + 1 };
     });
-  }, []);
+  }, [canLeave, location?.path]);
+  const moveNoteHistory = (delta: number) => {
+    if (history.entries[history.position + delta]?.path !== location?.path && !canLeave()) return;
+    setHistory((value) => ({ ...value, position: value.position + delta }));
+  };
 
   const go = useCallback((next: Page, section?: string) => {
-    if (next !== page) closeNote();
+    if (next !== page) {
+      if (!canLeave()) return;
+      setHistory(emptyHistory);
+    }
     if (next === "settings") setSettingsVisited(true);
     if (next !== page || section) setRoute({ page: next, section });
-  }, [closeNote, page]);
+  }, [canLeave, page]);
 
   const run = useCallback(async (action: () => Promise<CommandResult | void>) => {
     try {
@@ -223,7 +239,7 @@ export default function App() {
           {sync?.last_success && <span className="meta ellipsis">{relativeTime(sync.last_success)}</span>}
         </ButtonBase>
       </aside>
-      <main className="dashboard-main">
+      <main className={`dashboard-main${location ? " has-note" : ""}`}>
         <header className={`dashboard-header ${scrolled ? "scrolled" : ""}`}>
           <h1>{t(`nav.${page}`)}</h1>
           <div className="header-actions">
@@ -250,9 +266,10 @@ export default function App() {
             {settingsVisited && <div hidden={page !== "settings"}><SettingsView snapshot={snapshotData} onChanged={setupChanged} runAction={run} /></div>}
           </div>
         </div>
-        {location && <Suspense fallback={<aside className="note-viewer" aria-label={t("note.viewer")}><div className="viewer-body"><LoadingRows count={7} /></div></aside>}><NoteViewer location={location} paths={paths} open={openNote} close={closeNote}
-          back={history.position > 0 ? () => setHistory((value) => ({ ...value, position: value.position - 1 })) : undefined}
-          forward={history.position < history.entries.length - 1 ? () => setHistory((value) => ({ ...value, position: value.position + 1 })) : undefined}
+        {location && <Suspense fallback={<aside className="note-viewer" aria-label={t("note.viewer")}><div className="viewer-body"><LoadingRows count={7} /></div></aside>}><NoteViewer key={location.path} location={location} paths={paths} open={openNote} close={closeNote}
+          back={history.position > 0 ? () => moveNoteHistory(-1) : undefined}
+          forward={history.position < history.entries.length - 1 ? () => moveNoteHistory(1) : undefined}
+          onEditorState={onEditorState} onSaved={() => { void refreshSnapshot(true, true); void refreshLists(true, true); }}
           run={run} /></Suspense>}
       </main>
       <Snackbar open={Boolean(toast)} message={toast} autoHideDuration={4000} onClose={() => setToast(undefined)}

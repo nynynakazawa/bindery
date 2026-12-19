@@ -1,0 +1,9 @@
+# Add this line to ~/.codex/config.toml (and to each ~/.codex-homes/<account>/config.toml
+# if you use several Codex accounts). It must sit above the first [table] header.
+#
+# Codex runs `notify` when a turn completes and appends the turn as a JSON argument;
+# `bindery hook` ignores that argument, asks the daemon to sync, and always exits 0.
+#
+# Codex accepts only one `notify` program. If you already have one, keep yours and
+# call `bindery hook codex` from it instead.
+notify = ["bindery", "hook", "codex"]

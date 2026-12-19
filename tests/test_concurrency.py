@@ -180,6 +180,30 @@ def test_write_is_visible_all_at_once(tmp_path):
     assert set(seen) == {len(big)}
 
 
+def test_atomic_write_retries_a_windows_sharing_violation(tmp_path, monkeypatch):
+    from bindery import safeio
+
+    target = tmp_path / "note.md"
+    target.write_text("old", encoding="utf-8")
+    replace = safeio.os.replace
+    attempts = []
+
+    def replace_after_reader_closes(source, destination):
+        attempts.append(source)
+        if len(attempts) == 1:
+            error = PermissionError("destination is open")
+            error.winerror = 32
+            raise error
+        replace(source, destination)
+
+    monkeypatch.setattr(safeio.os, "replace", replace_after_reader_closes)
+    safeio.atomic_write(target, "new")
+
+    assert len(attempts) == 2 and attempts[0] == attempts[1]
+    assert target.read_text(encoding="utf-8") == "new"
+    assert list(tmp_path.iterdir()) == [target]
+
+
 def test_update_text_serialises_readers_and_writers(tmp_path):
     """The lock must cover the read, not just the write."""
     from bindery.safeio import update_text
