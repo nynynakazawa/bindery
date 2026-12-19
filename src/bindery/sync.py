@@ -784,12 +784,92 @@ def _vault_rel(vault: Path, real: Path) -> str | None:
     return _safe_rel(canonical)
 
 
-def _scan_vault(config, *, skipped: list[str] | None = None) -> tuple[dict[str, dict], list[str], list[str]]:
+def _disk_spelling(vault: Path, rel: str, *, listings: dict[Path, set[str]] | None = None) -> str | None:
+    """How ``rel`` is spelled on disk (NFC), or None if nothing is there.
+
+    On APFS, HFS+ and NTFS, ``vault / rel`` also opens a file whose name, or
+    one of whose directories, differs from ``rel`` only in case. Sync must
+    tell that twin apart from ``rel`` itself before deleting anything, so
+    each component is looked up in its directory listing. On a case-sensitive
+    filesystem the result is always ``rel`` or None.
+    """
+    if not os.path.lexists(vault / rel):
+        return None
+    if listings is None:
+        listings = {}
+    current = vault
+    spelled: list[str] = []
+    for part in rel.split("/"):
+        entries = listings.get(current)
+        if entries is None:
+            try:
+                entries = listings[current] = set(os.listdir(current))
+            except (FileNotFoundError, NotADirectoryError):
+                return None
+        if part in entries:
+            name = part
+        else:
+            key = portable.case_key(part)
+            matches = [entry for entry in entries if portable.case_key(entry) == key]
+            if len(matches) != 1:
+                return None
+            name = matches[0]
+        spelled.append(name)
+        current = current / name
+    return portable.nfc("/".join(spelled))
+
+
+def _case_aliases(state: dict) -> dict[str, str]:
+    """``{disk spelling: shared path}`` pairs sync itself created.
+
+    When sync writes ``journal/bindery/x.md`` on a case-insensitive disk that
+    already has ``journal/Bindery/``, the file lands as
+    ``journal/Bindery/x.md``. Nobody chose that spelling, so publishing it
+    would announce a rename that never happened, and a case-sensitive peer
+    that still writes to ``journal/bindery/`` would then hold two different
+    files whose names differ only in case. The alias keeps the shared name.
+    A rename the user makes afterwards changes the disk spelling, the alias
+    stops matching, and the rename is published like any other.
+    """
+    raw = state.get("case_aliases")
+    if not isinstance(raw, dict):
+        return {}
+    return {
+        spelling: shared for spelling, shared in raw.items()
+        if isinstance(spelling, str) and isinstance(shared, str) and spelling != shared
+        and portable.case_key(spelling) == portable.case_key(shared)
+    }
+
+
+def _live_case_aliases(config, aliases: dict[str, str]) -> dict[str, str]:
+    """The aliases whose shared path still opens the file under that spelling."""
+    listings: dict[Path, set[str]] = {}
+    return {
+        spelling: shared for spelling, shared in aliases.items()
+        if _disk_spelling(config.vault, shared, listings=listings) == spelling
+    }
+
+
+def _owned_sha(config, rel: str, aliases: dict[str, str]) -> str | None:
+    """Hash of the file that *is* ``rel``; None when only a case twin exists.
+
+    Deleting ``vault / rel`` on a case-insensitive disk would otherwise
+    remove a different, still-shared file whose name differs only in case.
+    """
+    spelling = _disk_spelling(config.vault, rel)
+    if spelling is None or aliases.get(spelling, spelling) != rel:
+        return None
+    return _current_sha(config.vault / rel)
+
+
+def _scan_vault(config, *, skipped: list[str] | None = None,
+                aliases: dict[str, str] | None = None) -> tuple[dict[str, dict], list[str], list[str]]:
     """Return manifest, detected secret paths, and unreadable Markdown paths.
 
     Files that can never be synced (a backslash in a POSIX name) are left
     out of the manifest and, when ``skipped`` is given, appended to it so
-    the caller can report them instead of dropping them silently.
+    the caller can report them instead of dropping them silently. A file
+    whose disk spelling is a live case alias is listed under its shared path.
     """
     manifest: dict[str, dict] = {}
     secret_paths: list[str] = []
@@ -812,6 +892,8 @@ def _scan_vault(config, *, skipped: list[str] | None = None) -> tuple[dict[str, 
             if skipped is not None:
                 skipped.append(real.relative_to(vault).as_posix())
             continue
+        if aliases:
+            rel = aliases.get(rel, rel)
         if _boundary_excluded(rel, config):
             continue
         try:
@@ -1152,7 +1234,8 @@ def _base_content(paths: SyncPaths, master: bytes, sync_id: str, base_commit: st
 
 def _plan(config, paths: SyncPaths, master: bytes, sync_id: str, base_doc: dict, local_files: dict,
           remote_doc: dict | None, remote_commit: str | None, held: set[str],
-          *, base_commit: str | None = None, record_pending_merges: bool = False) -> SyncPlan:
+          *, base_commit: str | None = None, record_pending_merges: bool = False,
+          aliases: dict[str, str] | None = None, vault_paths: set[str] | None = None) -> SyncPlan:
     from . import merge
 
     base_files = _manifest_files(base_doc)
@@ -1393,10 +1476,12 @@ def _plan(config, paths: SyncPaths, master: bytes, sync_id: str, base_doc: dict,
             plan.publish[rel] = dict(local)
             plan.base_after[rel] = dict(local)
         elif base is not None:
-            plan.items.append(PlanItem(rel, None, _current_sha(config.vault / rel), delete=True, source="remote"))
+            # Only the file that is ``rel`` itself: on a case-insensitive
+            # disk ``vault / rel`` may open a twin that is being kept.
+            plan.items.append(PlanItem(rel, None, _owned_sha(config, rel, aliases or {}), delete=True, source="remote"))
             plan.base_after.pop(rel, None)
 
-    _validate_plan_paths(config, plan, all_paths)
+    _validate_plan_paths(config, plan, set(all_paths), vault_paths=vault_paths)
     return plan
 
 
@@ -1409,20 +1494,25 @@ def _current_sha(path: Path) -> str | None:
         return None
 
 
-def _validate_plan_paths(config, plan: SyncPlan, all_paths: set[str]) -> None:
-    """Reject every unsafe or ambiguous path before the first vault write."""
+def _validate_plan_paths(config, plan: SyncPlan, all_paths: set[str],
+                         *, vault_paths: set[str] | None = None) -> None:
+    """Reject every unsafe or ambiguous path before the first vault write.
+
+    Case collisions are judged on the paths that will exist once the plan
+    is applied (published, written or left on disk). A path
+    that is only in the last checkpoint, or that this plan deletes, is the
+    old half of a case-only rename, not a second file. Judging the union of
+    checkpoint, local and remote instead made such a rename block forever:
+    the old spelling stays in the checkpoint until a sync succeeds.
+    """
     vault = config.vault.resolve()
     destinations = set(plan.publish) | {item.path for item in plan.items}
-    normalized: dict[str, str] = {}
-    for rel in sorted(set(all_paths) | destinations):
-        safe = _safe_rel(rel)
-        key = portable.case_key(safe)
-        other = normalized.get(key)
-        if other is not None:
-            # macOS and Windows would write both names to one file. Which one
-            # survives is a human decision, so stop before writing either.
-            raise SyncBlocked(f"case-insensitive path collision: {other}, {safe}")
-        normalized[key] = safe
+    deleted = {item.path for item in plan.items if item.delete}
+    survivors = set(plan.publish) | {item.path for item in plan.items if not item.delete}
+    survivors |= (vault_paths or set()) - deleted
+    for rel in sorted(all_paths | destinations):
+        _safe_rel(rel)
+    _validate_case_collisions(survivors)
 
     # On Windows a name such as "a:b.md" is not even a path inside the vault
     # ("a:" is a drive), so it must never be joined to the vault path.
@@ -1457,6 +1547,19 @@ def _validate_plan_paths(config, plan: SyncPlan, all_paths: set[str]) -> None:
                     item.data.decode("utf-8")
                 except UnicodeDecodeError as exc:
                     raise SyncBlocked(f"non-UTF-8 Markdown cannot be applied: {safe}") from exc
+
+
+def _validate_case_collisions(survivors: set[str]) -> None:
+    normalized: dict[str, str] = {}
+    for rel in sorted(survivors):
+        safe = _safe_rel(rel)
+        key = portable.case_key(safe)
+        other = normalized.get(key)
+        if other is not None:
+            # macOS and Windows would write both names to one file. Which one
+            # survives is a human decision, so stop before writing either.
+            raise SyncBlocked(f"case-insensitive path collision: {other}, {safe}")
+        normalized[key] = safe
 
 
 def _transaction_from_plan(paths: SyncPaths, plan: SyncPlan, master: bytes, sync_id: str,
@@ -1587,6 +1690,33 @@ def _remember_remote_writes(paths: SyncPaths, state: dict, transaction: dict, fi
         _save_state(paths, state)
 
 
+def _prune_case_twin_dirs(config, plan: SyncPlan, emptied: set[str]) -> None:
+    """Remove directories a case-only rename emptied before writing the new one.
+
+    ``emptied`` holds the disk spellings of the deleted files' directories.
+    One is removed only when it is now empty and a write in this plan needs a
+    directory of the same name in another case: on a case-insensitive disk
+    the new file would otherwise land in the old directory, undoing the
+    rename; on a case-sensitive one the old directory would linger empty.
+    """
+    wanted: dict[str, str] = {}
+    for item in plan.items:
+        if item.delete:
+            continue
+        parts = item.path.split("/")[:-1]
+        for depth in range(1, len(parts) + 1):
+            directory = "/".join(parts[:depth])
+            wanted.setdefault(portable.case_key(directory), directory)
+    for directory in sorted(emptied, key=lambda d: d.count("/"), reverse=True):
+        want = wanted.get(portable.case_key(directory))
+        if want is None or want == directory:
+            continue
+        try:
+            os.rmdir(config.vault / directory)
+        except OSError:
+            pass  # not empty: other files still live there, keep it
+
+
 def _apply_plan(config, paths: SyncPaths, plan: SyncPlan, master: bytes, sync_id: str) -> list[str]:
     transaction_info = _load_transaction(paths)
     if transaction_info is None:
@@ -1596,19 +1726,39 @@ def _apply_plan(config, paths: SyncPaths, plan: SyncPlan, master: bytes, sync_id
     _validate_plan_paths(config, plan, set(plan.publish) | {item.path for item in plan.items})
     completed = {str(path) for path in transaction.get("completed", []) if isinstance(path, str)}
     written: list[str] = []
+    # Move paired deletes ahead of writes so the old spelling cannot occupy
+    # the new destination on a case-insensitive disk. Keep other items ordered.
+    write_keys = {portable.case_key(item.path) for item in plan.items if not item.delete}
+    rename_deletes = {
+        item.path for item in plan.items if item.delete and portable.case_key(item.path) in write_keys
+    }
+    ordered = [item for item in plan.items if item.path in rename_deletes]
+    ordered.extend(item for item in plan.items if item.path not in rename_deletes)
     with vault_lock(config, timeout=10):
-        for item in plan.items:
+        state = _load_state(paths)
+        aliases = _live_case_aliases(config, _case_aliases(state))
+        emptied: set[str] = set()
+        for rel in rename_deletes:
+            parent = rel.rpartition("/")[0]
+            if parent:
+                parts = (_disk_spelling(config.vault, parent) or parent).split("/")
+                emptied.update("/".join(parts[:depth]) for depth in range(1, len(parts) + 1))
+        for index, item in enumerate(ordered):
+            if emptied and index == len(rename_deletes):
+                _prune_case_twin_dirs(config, plan, emptied)
             target = config.vault / item.path
             if item.path in completed:
                 expected_after = None if item.delete else str(transaction_item(transaction, item.path).get("write_sha256"))
-                if _current_sha(target) != expected_after:
+                current = _owned_sha(config, item.path, aliases) if item.delete else _current_sha(target)
+                if current != expected_after:
                     raise PlanChanged(f"vault changed after planned write: {item.path}")
                 written.append(item.path)
                 continue
-            if _current_sha(target) != item.expected_sha:
+            current = _owned_sha(config, item.path, aliases) if item.delete else _current_sha(target)
+            if current != item.expected_sha:
                 raise PlanChanged(f"vault changed while applying plan: {item.path}")
             if item.delete:
-                if target.exists():
+                if current is not None:
                     target.unlink()
             else:
                 data = _planned_data(paths, master, sync_id, item)
@@ -1617,6 +1767,20 @@ def _apply_plan(config, paths: SyncPaths, plan: SyncPlan, master: bytes, sync_id
                 target.parent.mkdir(parents=True, exist_ok=True)
                 if target.is_symlink():
                     raise PlanChanged(f"refusing to replace symlink: {item.path}")
+                parent, _, name = item.path.rpartition("/")
+                disk_parent = _disk_spelling(config.vault, parent) if parent else None
+                spelling = f"{disk_parent}/{name}" if disk_parent else item.path
+                owner = aliases.get(spelling, spelling)
+                if owner != item.path:
+                    # Persist the actual directory spelling before replacing
+                    # the file. A crash after replacement can leave the plan
+                    # incomplete or stale, and the next scan needs the alias.
+                    if spelling == item.path:
+                        aliases.pop(spelling)
+                    else:
+                        aliases[spelling] = item.path
+                    state["case_aliases"] = aliases
+                    _save_state(paths, state)
                 atomic_write(target, data)
             written.append(item.path)
             completed.add(item.path)
@@ -1864,7 +2028,9 @@ def _index_after_sync(config, written: list[str]) -> str:
         store = Store(config.db_path)
         for rel in sorted(set(written)):
             if rel.lower().endswith(".md"):
-                index_path(config, store, config.vault / rel, force=True)
+                # Index the file under the name the disk gave it, the one
+                # the full reindex below will see, not a case variant of it.
+                index_path(config, store, config.vault / (_disk_spelling(config.vault, rel) or rel), force=True)
         reindex(config, store)
         refresh_embeddings(config, store)
         if written and store.ann_enabled:
@@ -2193,7 +2359,8 @@ def run_sync(config, *, allow_public_host: bool = False, key_store: str | None =
             state["last_attempt"] = attempted_at
             hold_secrets = requested_hold or bool(state.get("hold_secrets_on_first_sync"))
             for _attempt in range(MAX_SYNC_ATTEMPTS):
-                local_files, secret_paths, unreadable = _scan_vault(config)
+                aliases = _live_case_aliases(config, _case_aliases(state))
+                local_files, secret_paths, unreadable = _scan_vault(config, aliases=aliases)
                 if unreadable:
                     raise SyncBlocked("cannot inspect Markdown before encryption: " + ", ".join(unreadable))
                 _fetch(paths)
@@ -2305,9 +2472,12 @@ def run_sync(config, *, allow_public_host: bool = False, key_store: str | None =
                         held,
                         base_commit=state.get("base_commit"),
                         record_pending_merges=_merge_command_configured(config),
+                        aliases=aliases,
+                        vault_paths=set(local_files),
                     )
                 else:
                     plan = transaction_plan
+                    _validate_plan_paths(config, plan, set(local_files), vault_paths=set(local_files))
 
                 if plan.items:
                     if transaction_plan is None:
@@ -2331,18 +2501,29 @@ def run_sync(config, *, allow_public_host: bool = False, key_store: str | None =
                         _record_encryptions(state, derive_keys(master)[2].hex(), encrypted)
                         _save_state(paths, state)
                     try:
-                        written = _apply_plan(config, paths, plan, master, str(state["sync_id"]))
+                        try:
+                            written = _apply_plan(config, paths, plan, master, str(state["sync_id"]))
+                        finally:
+                            # Application may have saved aliases even if it
+                            # stopped before the transaction marked the write.
+                            state["case_aliases"] = _case_aliases(_load_state(paths))
                     except PlanChanged:
-                        _remember_remote_writes(paths, state, _read_json(paths.transaction), {})
+                        partial = _read_json(paths.transaction)
+                        _remember_remote_writes(paths, state, partial, {})
                         paths.transaction.unlink(missing_ok=True)
                         if _attempt + 1 < MAX_SYNC_ATTEMPTS:
                             continue
                         raise SyncBlocked("vault changed during application; three rescans were exhausted")
                 else:
                     written = []
+                aliases = _live_case_aliases(config, _case_aliases(state))
+                if aliases:
+                    state["case_aliases"] = aliases
+                else:
+                    state.pop("case_aliases", None)
                 # The applied vault is now the source of the next manifest.
                 skipped_paths: list[str] = []
-                final_files, final_secrets, final_unreadable = _scan_vault(config, skipped=skipped_paths)
+                final_files, final_secrets, final_unreadable = _scan_vault(config, skipped=skipped_paths, aliases=aliases)
                 if plan.items:
                     _remember_remote_writes(paths, state, transaction, final_files, written=written)
                 if final_unreadable:
@@ -2377,6 +2558,7 @@ def run_sync(config, *, allow_public_host: bool = False, key_store: str | None =
                     if _unwritable_here(rel) and rel not in publish_files:
                         # Not on this disk, but still shared: republish as-is.
                         publish_files[rel] = dict(entry)
+                _validate_case_collisions(set(final_files) | set(publish_files))
                 local_head = _git_head(paths)
                 previous_hash = str(remote_hash or state.get("accepted_manifest") or "") or None
                 transport_same = {
@@ -2871,7 +3053,9 @@ def rekey(config, *, write: bool = False, purge_remote: bool = False,
                     raise SyncBlocked("rekey requires the local HEAD and remote HEAD to be the same after sync")
                 _initialise_repo(temp_paths, remote, write=True)
                 _ensure_format(temp_paths, write=True)
-                files, secret_paths, unreadable = _scan_vault(config)
+                files, secret_paths, unreadable = _scan_vault(
+                    config, aliases=_live_case_aliases(config, _case_aliases(state)),
+                )
                 if unreadable:
                     raise SyncBlocked("cannot rekey unreadable Markdown: " + ", ".join(unreadable))
                 base_files = _manifest_files(_base_from_state(state))

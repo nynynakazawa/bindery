@@ -8,6 +8,7 @@ policy (what gets written, kept, or reported), not NTFS itself.
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import unicodedata
 from pathlib import Path
@@ -21,6 +22,34 @@ from bindery.config import Config
 @pytest.fixture(autouse=True)
 def posix_by_default(monkeypatch):
     monkeypatch.setattr(sync.sys, "platform", "linux")
+
+
+def _case_insensitive(directory: Path) -> bool:
+    """True when ``directory``'s filesystem treats ``A`` and ``a`` as one name (APFS, NTFS)."""
+    probe = directory / "Bindery-Case-Probe"
+    probe.write_bytes(b"")
+    try:
+        return (directory / "bindery-case-probe").exists()
+    finally:
+        probe.unlink()
+
+
+def _normalization_insensitive(directory: Path) -> bool:
+    """True when an NFD name and its NFC spelling open the same file (APFS, HFS+)."""
+    nfd = unicodedata.normalize("NFD", "probe-é")
+    probe = directory / nfd
+    probe.write_bytes(b"")
+    try:
+        return (directory / unicodedata.normalize("NFC", nfd)).exists()
+    finally:
+        probe.unlink()
+
+
+def _rename_case(src: Path, dst: Path) -> None:
+    """Rename to a spelling that differs only in case, on any filesystem."""
+    step = src.with_name(src.name + ".case-step")
+    os.rename(src, step)
+    os.rename(step, dst)
 
 
 def _bare(tmp_path: Path) -> Path:
@@ -164,15 +193,23 @@ def test_nfd_file_name_is_renamed_to_nfc_and_reported(tmp_path):
     ca, remote = _init(tmp_path, {nfd: b"body\n"})
     result = _ok(ca, include_paths=True)
     names = [p.name for p in ca.vault.iterdir() if p.suffix == ".md"]
-    assert names == [nfc]
-    assert result.status["normalized_paths"] == [nfc]
-    assert nfc in _remote_files(ca, remote)
+    assert nfc in _remote_files(ca, remote) and nfd not in _remote_files(ca, remote)
+    if _normalization_insensitive(tmp_path):
+        # APFS/HFS+: both spellings already open the one file, so there is
+        # nothing to rename; the scan publishes the NFC spelling regardless.
+        assert len(names) == 1 and unicodedata.normalize("NFC", names[0]) == nfc
+        assert result.status["normalized_paths"] == []
+    else:
+        assert names == [nfc]
+        assert result.status["normalized_paths"] == [nfc]
 
     # The report is of the last run only.
     assert _ok(ca, include_paths=True).status["normalized_paths"] == []
 
 
 def test_nfd_and_nfc_twins_block_without_renaming_either(tmp_path):
+    if _normalization_insensitive(tmp_path):
+        pytest.skip("this filesystem cannot hold an NFD and an NFC twin; the second write replaces the first")
     nfd = unicodedata.normalize("NFD", "café.md")
     nfc = unicodedata.normalize("NFC", "café.md")
     ca, remote = _init(tmp_path, {nfd: b"decomposed\n", nfc: b"composed\n"})
@@ -184,6 +221,8 @@ def test_nfd_and_nfc_twins_block_without_renaming_either(tmp_path):
 
 
 def test_case_only_twins_block_with_both_names(tmp_path):
+    if _case_insensitive(tmp_path):
+        pytest.skip("this filesystem cannot hold Note.md and note.md at once; the second write replaces the first")
     ca, remote = _init(tmp_path, {"Note.md": b"upper\n", "note.md": b"lower\n"})
     result = sync.run_sync(ca)
     assert result.exit_code == 2
@@ -203,6 +242,135 @@ def test_remote_case_twin_of_a_local_file_blocks_before_writing(tmp_path):
     assert "case-insensitive" in result.message
     assert sorted(p.name for p in cb.vault.glob("*.md")) == ["plan.md"]
     assert (cb.vault / "plan.md").read_bytes() == b"from B\n"
+
+
+@pytest.mark.parametrize(("old", "new"), [
+    ("journal/entry.md", "journal/Entry.md"),
+    ("journal/bindery/daily/entry.md", "journal/Bindery/daily/entry.md"),
+    ("journal/bindery/daily/entry.md", "journal/Bindery/Daily/Entry.md"),
+])
+def test_case_only_rename_reaches_both_peers(tmp_path, old, new):
+    body = b"journal entry\n"
+    ca, remote = _init(tmp_path, {old: body})
+    _ok(ca)
+    cb = _join(ca, remote, tmp_path)
+    _ok(cb)
+
+    # Move the file through a distinct spelling, then use the new spelling
+    # for each directory as well, even if lookups on this filesystem fold case.
+    old_parts = old.split("/")
+    new_parts = new.split("/")
+    for i, (before, after) in enumerate(zip(old_parts, new_parts)):
+        if before != after:
+            parent = ca.vault.joinpath(*new_parts[:i])
+            _rename_case(parent / before, parent / after)
+    _ok(ca)
+    _ok(cb)
+    for config in (ca, cb):
+        assert [p.relative_to(config.vault).as_posix() for p in config.vault.rglob("*.md")] == [new]
+        assert (config.vault / new).read_bytes() == body
+    shared = _remote_files(ca, remote)
+    assert shared[new] == body and old not in shared
+    _ok(cb)
+    _ok(ca)
+    assert _remote_files(ca, remote) == shared
+
+
+def test_existing_directory_spelling_does_not_rename_incoming_notes(tmp_path):
+    old = "journal/bindery/entry.md"
+    disk_name = "journal/Bindery/entry.md"
+    ca, remote = _init(tmp_path, {old: b"journal entry\n"})
+    _ok(ca)
+    cb = _join(ca, remote, tmp_path)
+    (cb.vault / disk_name).parent.mkdir(parents=True)
+    # A local-only file keeps the pre-existing directory from being removed.
+    (cb.vault / "journal/Bindery/local.tmp").write_bytes(b"local\n")
+    expected = disk_name if _case_insensitive(cb.vault) else old
+
+    _ok(cb)
+    assert [p.relative_to(cb.vault).as_posix() for p in cb.vault.rglob("*.md")] == [expected]
+    head = _head(remote)
+    _ok(cb)
+    assert _head(remote) == head
+    shared = _remote_files(ca, remote)
+    assert old in shared and disk_name not in shared
+
+    # Subsequent writes from a peer using the shared path still update the note.
+    (ca.vault / old).write_bytes(b"appended journal entry\n")
+    _ok(ca)
+    _ok(cb)
+    assert (cb.vault / expected).read_bytes() == b"appended journal entry\n"
+
+
+@pytest.mark.parametrize("remote_advanced", [False, True])
+def test_interrupted_case_rename_under_existing_directory_resumes(tmp_path, monkeypatch, remote_advanced):
+    old = "journal/Bindery/entry.md"
+    new = "journal/bindery/entry.md"
+    body = b"edited journal entry\n"
+    ca, remote = _init(tmp_path, {old: b"journal entry\n"})
+    _ok(ca)
+    cb = _join(ca, remote, tmp_path)
+    _ok(cb)
+    keep = cb.vault / "journal/Bindery/local.tmp"
+    keep.write_bytes(b"local data\n")
+    (ca.vault / old).write_bytes(body)
+    _rename_case((ca.vault / old).parent, (ca.vault / new).parent)
+    _ok(ca)
+
+    original_write = sync.atomic_write
+
+    def stop_after_write(path, data):
+        original_write(path, data)
+        if path == cb.vault / new:
+            raise OSError("simulated stop after writing the renamed note")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(sync, "atomic_write", stop_after_write)
+        assert sync.run_sync(cb).exit_code == 1
+
+    expected_notes = []
+    if remote_advanced:
+        # Advancing the remote prevents reuse of the interrupted plan.
+        (ca.vault / "next.md").write_bytes(b"next entry\n")
+        _ok(ca)
+        expected_notes.append("next.md")
+    _ok(cb)
+    assert keep.read_bytes() == b"local data\n"
+    expected = old if _case_insensitive(cb.vault) else new
+    expected_notes.append(expected)
+    assert sorted(p.relative_to(cb.vault).as_posix() for p in cb.vault.rglob("*.md")) == sorted(expected_notes)
+    assert (cb.vault / expected).read_bytes() == body
+    shared = _remote_files(ca, remote)
+    assert shared[new] == body and old not in shared
+
+
+def test_resync_after_local_case_correction_ignores_stale_checkpoint(tmp_path):
+    old = "journal/bindery/entry.md"
+    new = "journal/Bindery/entry.md"
+    ca, remote = _init(tmp_path, {old: b"base\n"})
+    _ok(ca)
+    cb = _join(ca, remote, tmp_path)
+    _ok(cb)
+
+    # A legacy peer republishes the path under a different spelling. B
+    # has the updated bytes under the old spelling and a stale checkpoint.
+    (ca.vault / old).write_bytes(b"remote edit\n")
+    _rename_case((ca.vault / old).parent, (ca.vault / new).parent)
+    _ok(ca)
+    (cb.vault / old).write_bytes(b"remote edit\n")
+    result = sync.run_sync(cb)
+    assert result.exit_code == 2
+    assert result.status["git"] == "blocked"
+    assert old in result.message and new in result.message
+    assert (cb.vault / old).read_bytes() == b"remote edit\n"
+
+    _rename_case((cb.vault / old).parent, (cb.vault / new).parent)
+    result = _ok(cb)
+    assert result.status["git"] == "ok"
+    assert result.status["blocked_reason"] is None
+    assert [p.relative_to(cb.vault).as_posix() for p in cb.vault.rglob("*.md")] == [new]
+    assert (cb.vault / new).read_bytes() == b"remote edit\n"
+    _ok(ca)
 
 
 # --------------------------------------------------------------------------
