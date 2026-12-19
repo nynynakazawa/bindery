@@ -305,15 +305,16 @@ daemon 固有の項目は `daemon` キーの下に置きます: `running`、`pid
 - 理由: Stop フックはエージェントの応答完了ごとに走るので、ネットワーク待ちで数秒〜数十秒
   ブロックすると体感が悪化します。daemon に依頼して即座に戻るのが既定で、daemon がいないときだけ
   自分で同期します。
-- フックの登録（フェーズ B、`bindery install` の一部）:
-  - Claude Code: `~/.claude/settings.json` の `hooks.Stop` に `bindery sync --now --quiet` を追加。
+- フックの登録（フェーズ B、`bindery install --hooks`。実装は §13.3）:
+  - Claude Code: `~/.claude/settings.json` の `hooks.Stop` に `bindery sync --now --quiet` を追加
+    （実装では `bindery hook claude`。§13.3）。
   - Codex: `config.toml` の `notify`（ターン完了で起動されるプログラム）に同コマンドを追加。
     既存の `notify` がある場合は上書きせず、追加できないことを報告します。
   - Antigravity・その他: フック機構がないか不明なものは登録しません。MCP 経由の書き込みは Vault に
     落ちるので daemon の監視で拾えます。フックは遅延を縮めるための加速であり、なくても正しさは
     変わりません。
 - フックのコマンドも `BINDERY_CLIENT` を付けて登録し、daemon のログでどのクライアントの依頼か
-  分かるようにします。
+  分かるようにします（実装では `bindery hook <client>` の引数で渡し、`hook` が設定します）。
 
 ## 6. リース
 
@@ -668,9 +669,24 @@ bindery hook <client> [...]     # エージェントの Stop フック用。残�
   `hook` は残りの引数を無視し、標準入力を読まず、常に終了コード 0 で終わります。
 - `sync --now --quiet` も常に 0 で終わります。Claude Code の Stop フックは終了コード 2 で
   エージェントの終了を止めてしまうため、同期の失敗（`blocked` は 2）がそこに漏れないようにしています。
-- フックの自動登録（`bindery install` の一部にする案）は今回は行わず、`templates/hooks/` に
-  設定の断片を同梱して README で案内しました。`~/.claude/settings.json` と Codex の `config.toml`
-  は利用者の設定が多く、Codex の `notify` は1つしか持てないため、上書きの判断を利用者に残します。
+- フックは `bindery install --hooks [--write]` と `bindery setup --write`（手順 5/6）で自動登録します
+  （実装は `bindery/hooks.py`）。どちらのファイルも利用者の設定が多いので、上書きせずにマージします。
+  - Claude Code: `~/.claude/settings.json` の `hooks.Stop` に
+    `{"hooks":[{"type":"command","command":"<bindery> hook claude","timeout":30}]}` を追加します。
+    他のフック・キー・Stop の既存項目は残し、JSONC の編集（`bindery/jsonc.py`）を使うのでコメントも
+    残ります。既に `bindery hook claude`（テンプレートの素の形、絶対パス、`python -m bindery` の形の
+    どれでも）があれば何もしません。
+  - Codex: `~/.codex/config.toml` と `~/.codex-homes/*/config.toml` のそれぞれで、`notify` が無ければ
+    最初のテーブル見出しの前（見出し直前のコメント行より前）に `notify = ["<bindery>", "hook", "codex"]`
+    を挿入します。既に Bindery の `notify` なら変更しません。別の `notify` があれば **上書きせず**、
+    その旨と「自分の notify から `bindery hook codex` を呼ぶ」よう表示してスキップします。これは
+    失敗扱いにしません（フックは加速にすぎず、無くても daemon が同期するため）。
+  - `<bindery>` は MCP の登録と同じ `_server_command()` の解決結果（実行中の環境の `bindery`、無ければ
+    `python -m bindery`）で、PATH に無い環境でも動きます。
+  - 解析できないファイル（壊れた JSON / TOML、`hooks.Stop` が配列でない等）は無変更で失敗として報告します。
+    書き換え結果は読み直して、元の内容にフックだけを加えたものと一致する場合にだけ書きます。
+  - `--write` が無ければ何も書かず、追加・登録済み・競合の見込みだけを表示します。
+  `templates/hooks/` の断片は手作業用として残しています。
 
 ### 13.4 リース（§6）
 

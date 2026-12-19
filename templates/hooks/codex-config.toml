@@ -1,3 +1,6 @@
+# `bindery install --hooks --write` adds this line for you (to every Codex home it
+# finds) unless a `notify` is already there. To do it by hand instead:
+#
 # Add this line to ~/.codex/config.toml (and to each ~/.codex-homes/<account>/config.toml
 # if you use several Codex accounts). It must sit above the first [table] header.
 #

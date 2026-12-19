@@ -20,7 +20,7 @@ import tomllib
 import shlex
 from pathlib import Path
 
-from . import __version__, jsonc
+from . import __version__, hooks, jsonc
 from .config import Config, _clean_prefixes
 from .episodes import set_baseline
 from .indexer import index_path, reindex
@@ -1509,12 +1509,94 @@ def cmd_project(args: argparse.Namespace) -> int:
     return 2
 
 
+def _hook_targets() -> dict[str, tuple[str, str, Path]]:
+    """Every file that can carry a Bindery hook: id -> (agent, label, path).
+
+    Keyed like the install targets, so ``install codex:<account> --hooks``
+    names one Codex account the same way ``install`` does.
+    """
+    from . import clients_registry
+
+    targets = {"claude": ("claude", "Claude Code", hooks.claude_settings_path())}
+    codex_path = clients_registry.user_path(clients_registry.get("codex"))
+    if codex_path is not None:
+        targets["codex"] = ("codex", "Codex", codex_path)
+    for home in _codex_account_homes():
+        targets[f"codex:{home.name}"] = ("codex", f"Codex account '{home.name}'", home / "config.toml")
+    return targets
+
+
+def _register_hooks(config: Config, *, write: bool, only: str | None = None, indent: str = "") -> bool:
+    """Register `bindery hook <agent>` with Claude Code and Codex. True on failure.
+
+    A Codex ``notify`` that belongs to someone else is reported and skipped,
+    never replaced, and does not count as a failure: Codex runs only one
+    notify program, the hook is an optimisation, and the daemon still syncs
+    without it. A file that cannot be parsed is a failure and stays untouched.
+    """
+    command, extra = _server_command()
+    targets = _hook_targets()
+    detected = _detect_clients() if only is None else set(targets)
+    failed = False
+    for key, (agent, label, path) in targets.items():
+        if (only is not None and key != only) or key not in detected:
+            continue
+        argv = [command, *extra, "hook", agent]
+        what = "Stop hook" if agent == "claude" else "notify"
+        status = hooks.PRESENT
+
+        def transform(raw: str, agent: str = agent, argv: list[str] = argv) -> str:
+            nonlocal status
+            if agent == "claude":
+                updated, status = hooks.register_claude(raw, hooks.command_line(argv))
+            else:
+                updated, status = hooks.register_codex(raw, argv)
+            return updated
+
+        try:
+            if write:
+                atomic_config_update(path, transform, lock_dir=config.state_dir)
+            else:
+                transform(path.read_text(encoding="utf-8") if path.exists() else "")
+        except (hooks.HookError, ConcurrentUpdate, OSError, UnicodeError) as exc:
+            print(f"{indent}! {label}: {path}: {exc} - left untouched", file=sys.stderr)
+            failed = True
+            continue
+        if status == hooks.CONFLICT:
+            print(f"{indent}! {label}: {path} already has its own notify - left alone.")
+            print(f"{indent}  Codex runs one notify program; to sync after each turn, call "
+                  f"`bindery hook codex` from yours.")
+        elif status == hooks.PRESENT:
+            print(f"{indent}{label}: {what} already registered in {path}")
+        elif write:
+            print(f"{indent}{label}: added {what} to {path}")
+        else:
+            print(f"{indent}{label}: would add {what} to {path}")
+    return failed
+
+
+def _install_hooks(args: argparse.Namespace) -> int:
+    config = _config_from(args)
+    targets = _hook_targets()
+    if args.client and args.client not in targets:
+        print(f"Hooks can be registered for: {', '.join(targets)} (not {args.client!r}).", file=sys.stderr)
+        return 2
+    mode = "" if args.write else " (dry run - nothing will be written)"
+    print(f"# Agent hooks: sync right after each turn{mode}")
+    failed = _register_hooks(config, write=args.write, only=args.client)
+    if not args.write:
+        print("\nRe-run with --write to apply. Existing files are backed up, never replaced.")
+    return 1 if failed else 0
+
+
 def cmd_install(args: argparse.Namespace) -> int:
     """Print - or apply - client configuration.
 
     With no client named, every supported client is emitted, so no one client
     is treated as the primary one.
     """
+    if getattr(args, "hooks", False):
+        return _install_hooks(args)
     config = _config_from(args)
     scope = "project" if getattr(args, "local", False) else "user"
     targets = _client_targets(config, scope, pinned_project=getattr(args, "project", None), extended=True)
@@ -1589,7 +1671,7 @@ def cmd_setup(args: argparse.Namespace) -> int:
     print(f"  vault:   {config.vault}")
     print(f"  project: {resolve_project(state_dir=config.state_dir).describe()}")
 
-    steps = 5
+    steps = 6
     print(f"\n[1/{steps}] semantic search")
     if not config.semantic:
         print("  turned off (BINDERY_SEMANTIC=0 or --no-semantic) - keyword search only")
@@ -1649,7 +1731,10 @@ def cmd_setup(args: argparse.Namespace) -> int:
         else:
             print(f"  {spec['label']}: would write {spec['path']} [{spec['scope']} scope]")
 
-    print(f"\n[5/{steps}] agent instructions (this is the step that makes anything get recorded)")
+    print(f"\n[5/{steps}] agent hooks (sync right after each turn)")
+    hooks_failed = _register_hooks(config, write=args.write, indent="  ")
+
+    print(f"\n[6/{steps}] agent instructions (this is the step that makes anything get recorded)")
     prompt_status = 0
     if args.write:
         prompt_status = cmd_prompt(argparse.Namespace(write=True, user=True))
@@ -1667,7 +1752,7 @@ def cmd_setup(args: argparse.Namespace) -> int:
     if store is not None:
         store.close()
     print("\nRestart your agents so they pick up the new configuration.")
-    return 0 if ok and not config_failed and prompt_status == 0 else 1
+    return 0 if ok and not config_failed and not hooks_failed and prompt_status == 0 else 1
 
 
 def _prepare_semantic(config: Config) -> None:
@@ -1864,6 +1949,9 @@ def build_parser() -> argparse.ArgumentParser:
                            help="Configure clients with project scope where supported "
                                 "(Claude Code: ./.mcp.json; Antigravity: "
                                 "./.agents/mcp_config.json). Codex remains global.")
+    p_install.add_argument("--hooks", action="store_true",
+                           help="Register `bindery hook` with Claude Code (Stop hook) and Codex "
+                                "(notify) instead of the MCP servers. Never replaces another notify.")
     p_install.set_defaults(func=cmd_install)
 
     p_setup = sub.add_parser("setup", help="Index, configure every agent, and install the instructions.")

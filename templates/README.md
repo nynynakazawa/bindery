@@ -1,8 +1,15 @@
 # Templates
 
-Files to copy or merge into other programs' configuration. Bindery never
-writes these for you, because each target file belongs to another program
-and usually holds your own settings.
+Files to copy or merge into other programs' configuration. The merge
+templates are never written for you, because each target file belongs to
+another program and usually holds your own settings.
+
+The two hook templates are the manual fallback: `bindery install --hooks --write`
+(and `bindery setup --write`) registers the same hooks automatically, merging
+into the existing files without replacing anything - other Stop hooks and keys
+in `settings.json` stay, and a Codex `notify` that is not Bindery's is left
+alone and reported. Use the templates when you prefer to edit by hand, or to
+call `bindery hook codex` from a `notify` program of your own.
 
 | File | Goes into | What it does |
 | --- | --- | --- |

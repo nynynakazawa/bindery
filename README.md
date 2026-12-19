@@ -158,8 +158,9 @@ bindery setup --write    # do it
 
 That is the whole installation. `setup --write` fetches the embedding model,
 indexes the vault, records which sessions already exist so that none of your
-history is ingested, configures every agent it finds, installs the agent
-instructions, and then proves it works by writing a note and searching for it:
+history is ingested, configures every agent it finds, registers the Claude Code
+and Codex hooks that sync after each turn (see [Agent Stop hooks](#agent-stop-hooks)),
+installs the agent instructions, and then proves it works by writing a note and searching for it:
 
 ```
 checking:
@@ -588,13 +589,25 @@ bindery sync install --mode daemon --write    # launchd / systemd user service /
 ### Agent Stop hooks
 
 Optional: syncing right after each agent turn, without waiting for the file
-watcher. Copy the snippets from [`templates/hooks/`](templates/hooks/):
+watcher. `bindery setup --write` registers them; to do only this step:
 
-- Claude Code: merge `claude-code-settings.json` into `~/.claude/settings.json`.
-  It runs `bindery hook claude` when a turn ends.
-- Codex: add `notify = ["bindery", "hook", "codex"]` from `codex-config.toml`
-  to `~/.codex/config.toml`. Codex allows one `notify`; if you have one, call
-  `bindery hook codex` from it.
+```bash
+bindery install --hooks            # show what would change
+bindery install --hooks --write    # apply
+```
+
+- Claude Code: adds a `hooks.Stop` entry running `bindery hook claude` to
+  `~/.claude/settings.json`. Your other hooks and settings (and comments) stay,
+  and a second run adds nothing.
+- Codex: adds `notify = ["bindery", "hook", "codex"]` above the first table of
+  `~/.codex/config.toml` and of each `~/.codex-homes/*/config.toml`. Codex
+  allows one `notify`; if a file already has one that is not Bindery's, it is
+  left alone and reported - call `bindery hook codex` from your program.
+
+Bindery writes the full path of the `bindery` it runs from, so the hooks work
+even when `bindery` is not on the agent's PATH. Files that cannot be parsed are
+reported and left untouched. To edit by hand instead, see
+[`templates/hooks/`](templates/hooks/).
 
 `bindery hook` ignores the arguments the agent adds, never reads stdin, and
 always exits 0, so a sync problem can never stop an agent from finishing.
