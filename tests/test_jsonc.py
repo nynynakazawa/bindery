@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 
 import pytest
 
@@ -201,7 +202,9 @@ def test_install_into_zed_settings_with_comments(config, home):
     assert _registered_entry(spec)["env"]["BINDERY_VAULT"] == str(config.vault)
     assert main(["install", "zed", "--write", "--vault", str(config.vault)]) == 0
     again = path.read_text(encoding="utf-8")
-    assert again.count('"bindery"') == 1
+    # Count the key, not the string: on Windows the command is
+    # `python.exe -m bindery`, so "bindery" also appears in args.
+    assert len(re.findall(r'"bindery"\s*:', again)) == 1
     assert again == written
 
 
