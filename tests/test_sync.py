@@ -56,13 +56,16 @@ def _pair(a, b, remote, tmp_path):
     return ca, cb
 
 
-def test_remote_url_policy_rejects_unsafe_transports():
+def test_remote_url_policy_rejects_unsafe_transports(tmp_path):
     for value in ("-u", "ext::sh -c evil", "https://example.test/x", "ssh://u:pw@example.test/x"):
         with pytest.raises(sync.SyncError):
             sync.validate_remote(value)
     with pytest.raises(sync.SyncError):
         sync.validate_remote("github.com:user/repo.git")
-    assert sync.validate_remote("file:///tmp/bindery.git").kind == "file"
+    path = tmp_path / "remote repository.git"
+    remote = sync.validate_remote(path.as_uri())
+    assert remote.kind == "file"
+    assert remote.path == path
 
 
 def test_blob_authentication_and_path_names_are_not_plaintext():
@@ -329,13 +332,14 @@ def test_json_contract_is_one_object_and_sync_status_is_non_secret(tmp_path, cap
 
 def test_scheduler_dry_run_uses_absolute_paths_and_escapes_percent(tmp_path, capsys, monkeypatch):
     monkeypatch.setattr(sync.sys, "platform", "linux")
+    monkeypatch.setattr(Path, "home", lambda: tmp_path / "home")
     vault = tmp_path / "vault"
     vault.mkdir()
     config = Config.resolve(vault=vault, state_dir=tmp_path / "state", semantic=False)
     result = sync.install_scheduler(config, interval=301, write=False)
     assert result.exit_code == 0
     output = capsys.readouterr().out
-    assert str(vault.resolve()) in output
+    assert f"--vault {sync._systemd_quote(str(vault.resolve()))}" in output
     assert "ExecStart=" in output
 
 
@@ -343,7 +347,7 @@ def test_scheduler_dry_run_uses_absolute_paths_and_escapes_percent(tmp_path, cap
 @pytest.mark.parametrize("opt_in", ["none", "flag", "environment"])
 def test_scheduler_records_hold_setting(tmp_path, monkeypatch, platform, opt_in):
     monkeypatch.setattr(sync.sys, "platform", platform)
-    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setattr(Path, "home", lambda: tmp_path / "home")
     run = subprocess.run
 
     def fake_run(command, **kwargs):
@@ -374,7 +378,7 @@ def test_scheduler_records_hold_setting(tmp_path, monkeypatch, platform, opt_in)
 
 def test_scheduler_write_and_uninstall_are_user_scoped(tmp_path, monkeypatch):
     monkeypatch.setattr(sync.sys, "platform", "linux")
-    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setattr(Path, "home", lambda: tmp_path / "home")
     vault = tmp_path / "vault"
     vault.mkdir()
     config = Config.resolve(vault=vault, state_dir=tmp_path / "state", semantic=False)
@@ -830,8 +834,9 @@ def test_auto_keychain_interaction_falls_back_to_private_file(tmp_path, monkeypa
     paths = sync.paths_for(config)
     state = json.loads(paths.state.read_text(encoding="utf-8"))
     assert state["key_store"] == "file"
-    assert paths.root.stat().st_mode & 0o777 == 0o700
-    assert paths.key.stat().st_mode & 0o777 == 0o600
+    if os.name != "nt":
+        assert paths.root.stat().st_mode & 0o777 == 0o700
+        assert paths.key.stat().st_mode & 0o777 == 0o600
     assert sync.load_key(config, state, paths) == base64.b64decode(paths.key.read_text().strip())
 
 
@@ -1216,7 +1221,7 @@ def test_encryption_count_tracks_real_calls_per_key_and_noop_does_not_increment(
 
 def test_systemd_quote_escapes_dollar_percent_and_rejects_controls(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(sync.sys, "platform", "linux")
-    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setattr(Path, "home", lambda: tmp_path / "home")
     vault = tmp_path / "vault$NAME%value"
     vault.mkdir()
     config = Config.resolve(vault=vault, state_dir=tmp_path / "state", semantic=False)
@@ -1226,10 +1231,12 @@ def test_systemd_quote_escapes_dollar_percent_and_rejects_controls(tmp_path, mon
     assert "$$NAME" in output
     assert "%%value" in output
 
-    bad_vault = tmp_path / "bad\npath"
-    bad_vault.mkdir()
-    bad = Config.resolve(vault=bad_vault, state_dir=tmp_path / "bad-state", semantic=False)
-    assert sync.install_scheduler(bad, write=False, emit=False).exit_code == 1
+    command = sync._scheduler_command(config)
+    command[command.index("--vault") + 1] = str(tmp_path / "bad\npath")
+    monkeypatch.setattr(sync, "_scheduler_command", lambda *args, **kwargs: command)
+    result = sync.install_scheduler(config, write=False, emit=False)
+    assert result.exit_code == 1
+    assert "control characters" in result.message
 
 
 def test_sync_returns_blocked_on_vault_lock_timeout_without_writing(tmp_path, monkeypatch):

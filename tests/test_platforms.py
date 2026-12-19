@@ -32,7 +32,7 @@ class Completed:
 def home(tmp_path, monkeypatch):
     home = tmp_path / "home"
     home.mkdir()
-    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setattr(Path, "home", lambda: home)
     return home
 
 
@@ -164,6 +164,8 @@ def test_windows_program_prefers_pythonw_then_console_script(tmp_path, monkeypat
 
 def test_macos_install_reloads_the_agent(tmp_path, monkeypatch, home, calls):
     monkeypatch.setattr(sync.sys, "platform", "darwin")
+    uid = 501
+    monkeypatch.setattr(os, "getuid", lambda: uid, raising=False)
     config = _config(tmp_path)
     assert sync.install_scheduler(config, interval=120, write=True).exit_code == 0
     key = sync.vault_key(config.vault)
@@ -171,7 +173,6 @@ def test_macos_install_reloads_the_agent(tmp_path, monkeypatch, home, calls):
     plist = plistlib.loads(plist_path.read_bytes())
     assert plist["StartInterval"] == 120
     assert plist["ProgramArguments"][-4:] == ["--vault", str(config.vault), "--state-dir", str(config.state_dir)]
-    uid = os.getuid()
     assert calls == [
         ["launchctl", "bootout", f"gui/{uid}/com.bindery.sync.{key}"],
         ["launchctl", "bootstrap", f"gui/{uid}", str(plist_path)],

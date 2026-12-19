@@ -14,6 +14,7 @@ substrings in any script.
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 import struct
 from collections.abc import Iterator
@@ -186,6 +187,8 @@ class Store:
         # processes starting at once resolve through the busy timeout.
         self.conn.executescript(_SCHEMA)
         with self.write():
+            if os.name == "nt":
+                self._migrate_windows_paths()
             self.set_meta("schema_version", str(SCHEMA_VERSION))
             if self._pending_rebuild:
                 self.set_meta("rebuild_required", "1")
@@ -318,6 +321,32 @@ class Store:
             "DROP TABLE IF EXISTS notes",
         ):
             self.conn.execute(statement)
+
+    def _migrate_windows_paths(self) -> None:
+        """Keep indexed chunks and retrieval history when changing path separators."""
+        for row in self.conn.execute("SELECT path FROM notes WHERE instr(path, char(92))").fetchall():
+            old = row["path"]
+            path = old.replace("\\", "/")
+            if self.note_digest(path) is None:
+                self.conn.execute("UPDATE notes SET path=? WHERE path=?", (path, old))
+            else:
+                # Older writers can still leave a duplicate after migration.
+                dim = self.get_meta("vector_dim")
+                if dim:
+                    self._ensure_vec_table(int(dim))
+                self.delete_note(old)
+        self.conn.execute("""
+            INSERT INTO usage(path, uses, impressions, last_used, last_shown, pinned)
+            SELECT replace(path, char(92), '/'), uses, impressions, last_used, last_shown, pinned
+            FROM usage WHERE instr(path, char(92))
+            ON CONFLICT(path) DO UPDATE SET
+                uses = usage.uses + excluded.uses,
+                impressions = usage.impressions + excluded.impressions,
+                last_used = max(usage.last_used, excluded.last_used),
+                last_shown = max(usage.last_shown, excluded.last_shown),
+                pinned = max(usage.pinned, excluded.pinned)
+        """)
+        self.conn.execute("DELETE FROM usage WHERE instr(path, char(92))")
 
     # -------------------------------------------------------- transactions
 

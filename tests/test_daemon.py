@@ -279,19 +279,29 @@ def test_stdin_watch_stops_when_parent_pipe_closes(config, monkeypatch, broken_p
 
 # ------------------------------------------------------------ a real process
 
+_DAEMON_EVENT_TIMEOUT = 60.0
+
+
 def _spawn(config, *extra):
     env = {
         **os.environ,
         "PYTHONPATH": str(Path(__file__).resolve().parents[1] / "src"),
         "PYTHONIOENCODING": "utf-8",
     }
+    # Pytest's faulthandler only traces the test runner. Get the daemon's
+    # stacks on stderr before the event wait kills an unresponsive daemon.
+    script = (
+        "import faulthandler, runpy; "
+        f"faulthandler.dump_traceback_later({_DAEMON_EVENT_TIMEOUT - 5}, repeat=True); "
+        "runpy.run_module('bindery', run_name='__main__', alter_sys=True)"
+    )
     return stdio_process(
-        sys.executable, "-m", "bindery", "daemon", "--json", "--vault", str(config.vault),
+        sys.executable, "-c", script, "daemon", "--json", "--vault", str(config.vault),
         "--state-dir", str(config.state_dir), *extra, env=env,
     )
 
 
-async def _next_event(stdout, wanted: str, timeout: float = 60.0) -> dict:
+async def _next_event(stdout, wanted: str, timeout: float = _DAEMON_EVENT_TIMEOUT) -> dict:
     seen = []
     try:
         async with asyncio.timeout(timeout):

@@ -27,6 +27,7 @@ import os
 import queue
 import random
 import signal
+import stat
 import sys
 import threading
 import time
@@ -605,17 +606,42 @@ def _iso_after(wall_now: float, seconds: float) -> str:
     return moment.isoformat().replace("+00:00", "Z")
 
 
+def _watch_windows_stdin_pipe(stream, stop: threading.Event) -> bool:
+    """Watch a Windows stdin pipe without leaving a blocking read pending."""
+    import _winapi
+    import msvcrt
+
+    try:
+        fd = stream.fileno()
+        if not stat.S_ISFIFO(os.fstat(fd).st_mode):
+            return False
+    except (OSError, ValueError):
+        return False
+
+    # An outstanding read on a synchronous pipe can block other operations
+    # on the handle, including when launching a child process.
+    handle = msvcrt.get_osfhandle(fd)
+    while not stop.is_set():
+        available, _ = _winapi.PeekNamedPipe(handle)
+        if available:
+            if not os.read(fd, min(available, 4096)):
+                break
+        else:
+            stop.wait(TICK)
+    return True
+
+
 def _watch_stdin(daemon: Daemon) -> None:
     """Stop when stdin closes: the parent (GUI) went away or asked us to stop."""
     stream = getattr(sys.stdin, "buffer", sys.stdin)
     try:
-        while True:
-            chunk = stream.read(1)
-            if not chunk:
-                break
+        if os.name != "nt" or not _watch_windows_stdin_pipe(stream, daemon.stop):
+            while stream.read(1):
+                pass
     except (OSError, ValueError):
         pass
-    daemon.request_stop("stdin_closed")
+    if not daemon.stop.is_set():
+        daemon.request_stop("stdin_closed")
 
 
 def main(config, *, json_output: bool = False, exit_on_stdin_eof: bool = False,

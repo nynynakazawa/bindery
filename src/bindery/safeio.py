@@ -142,6 +142,19 @@ def _fsync_dir(directory: Path) -> None:
         os.close(fd)
 
 
+def _replace_file(source: Path, target: Path) -> None:
+    # Windows readers can briefly deny deletion of the destination.
+    deadline = time.monotonic() + 1.0
+    while True:
+        try:
+            os.replace(source, target)
+            return
+        except PermissionError as exc:
+            if getattr(exc, "winerror", None) not in {5, 32, 33} or time.monotonic() >= deadline:
+                raise
+            time.sleep(0.01)
+
+
 def atomic_write(path: Path, text: str | bytes, *, encoding: str = "utf-8") -> None:
     """Replace ``path`` with ``text`` in a single, all-or-nothing step.
 
@@ -163,7 +176,7 @@ def atomic_write(path: Path, text: str | bytes, *, encoding: str = "utf-8") -> N
                 handle.write(text)
                 handle.flush()
                 os.fsync(handle.fileno())
-        os.replace(tmp, path)
+        _replace_file(tmp, path)
     except BaseException:
         tmp.unlink(missing_ok=True)
         raise

@@ -2,6 +2,7 @@
 
 import json
 import time
+import tomllib
 
 from bindery.config import Config
 from bindery.growth import AUTO_CAPTURE_MIN_SIGNALS, SESSION_PREFIX, SessionRecord, promotion_candidates
@@ -181,11 +182,13 @@ def test_install_write_updates_a_stale_codex_command(tmp_path, monkeypatch, conf
     main(["install", "codex", "--write", "--vault", str(config.vault)])
     body = conf.read_text(encoding="utf-8")
 
-    assert "/gone/old/path" not in body
-    assert "/old/vault" not in body
-    assert body.count("[mcp_servers.bindery]") == 1
-    assert "keep-me" in body                       # other servers survive
-    assert str(config.vault) in body
+    servers = tomllib.loads(body)["mcp_servers"]
+    assert servers["other"]["command"] == "keep-me"
+    entry = servers["bindery"]
+    assert entry["command"] != "/gone/old/path"
+    args = entry["args"]
+    assert args[args.index("--vault") + 1] == str(config.vault)
+    assert entry["env"]["BINDERY_VAULT"] == str(config.vault)
     assert "updated" in capsys.readouterr().out
 
 

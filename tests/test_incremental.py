@@ -8,6 +8,9 @@ the second made semantic search decay exactly as the memory grew.
 
 from __future__ import annotations
 
+from contextlib import closing
+from types import SimpleNamespace
+
 import pytest
 
 from bindery.config import Config
@@ -252,3 +255,43 @@ def test_an_upgrade_that_resets_the_index_says_so(tmp_path):
         assert not upgraded.rebuild_required
     finally:
         store_module.SCHEMA_VERSION = original
+
+
+def test_windows_path_migration_preserves_chunks_and_merges_usage(config, monkeypatch):
+    import bindery.store as store_module
+
+    path = config.vault / "adr" / "db.md"
+    path.parent.mkdir()
+    path.write_text("# SQLite\n\nUse WAL.", encoding="utf-8")
+    canonical = "adr/db.md"
+    legacy = "adr\\db.md"
+
+    with closing(Store(config.db_path)) as store:
+        reindex(config, store)
+        chunk_ids = store.chunk_ids_for(canonical)
+        store.conn.execute("UPDATE notes SET path=? WHERE path=?", (legacy, canonical))
+        store.record_use([legacy, canonical])
+        store.record_impressions([legacy, legacy, canonical])
+        store.set_pinned(legacy, True)
+
+    monkeypatch.setattr(store_module, "os", SimpleNamespace(name="nt"))
+    with closing(Store(config.db_path)) as store:
+        assert chunk_ids and store.chunk_ids_for(canonical) == chunk_ids
+        assert store.all_paths() == {canonical}
+        uses, last_used, pinned = store.usage_map()[canonical]
+        assert (uses, pinned) == (2, 1)
+        assert last_used > 0
+        assert store.conn.execute("SELECT path, impressions FROM usage").fetchone()[:] == (canonical, 3)
+        assert set(store.usage_map()) == {canonical}
+        # An older install can still write a native path after the upgrade.
+        store.upsert_note(
+            path=legacy, title="Duplicated note", tags=[], mtime=0, digest="old",
+            chunks=[("", "Legacy chunk", 2)], links=[],
+        )
+        store.record_use([legacy])
+
+    with closing(Store(config.db_path)) as store:
+        assert store.all_paths() == {canonical}
+        assert store.chunk_ids_for(canonical) == chunk_ids
+        assert store.stats()["chunks"] == len(chunk_ids)
+        assert store.usage_map()[canonical][0] == 3

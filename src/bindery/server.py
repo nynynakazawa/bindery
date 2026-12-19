@@ -193,7 +193,7 @@ class MemoryServer:
         """
         target = self.config.vault / rel
         index_path(self.config, self.store, target)
-        refresh_embeddings(self.config, self.store, self.store.chunk_ids_for(rel))
+        refresh_embeddings(self.config, self.store, self.store.chunk_ids_for(Path(rel).as_posix()))
 
     # ----------------------------------------------------------- tool impls
 
@@ -297,11 +297,12 @@ class MemoryServer:
             return f"Refused: {rel!r} is outside the configured index boundary."
         if not target.exists():
             return f"Not found: {rel}"
-        if self._offered.pop(rel, "missing") is None:
+        note_path = Path(rel).as_posix()
+        if self._offered.pop(note_path, "missing") is None:
             # Followed a search result through to the note. That is the one
             # thing this server can observe that distinguishes "we showed it"
             # from "it helped", so it is the only signal that trains ranking.
-            self.store.record_use([rel])
+            self.store.record_use([note_path])
             self.store.commit()
         text = target.read_text(encoding="utf-8")
         cap = args.get("max_tokens") or self.config.max_tokens
