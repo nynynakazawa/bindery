@@ -110,7 +110,9 @@ async function getStatus(): Promise<StatusInfo> {
 }
 
 async function getClients(): Promise<ClientsInfo> {
-  return binderyJson<ClientsInfo>(["clients", "--json"], emptyClients("Bindery clients unavailable"));
+  const fallback = emptyClients("Bindery clients unavailable");
+  const clients = await binderyJson<ClientsInfo>(["clients", "--json"], fallback);
+  return Array.isArray(clients.clients) && Array.isArray(clients.connections) ? clients : fallback;
 }
 
 async function getSync(fallback = emptySync("Bindery sync status unavailable")): Promise<SyncInfo> {
@@ -206,8 +208,6 @@ function showDashboard(): void {
   dashboard.focus();
 }
 
-const DASHBOARD_OUTPUT_LIMIT = 16 * 1024 * 1024;
-
 async function runContract<T extends object>(args: string[], options?: CommandOptions) {
   const executable = await ensureBinderyPath();
   return executable ? runJsonCommand<T | ContractFailure>(executable, args, { maxBuffer: CONTRACT_BUFFER_LIMIT, ...options }) : undefined;
@@ -228,7 +228,7 @@ async function setClientPermission({ id, permission, enabled }: PermissionChange
 }
 
 function dashboardJson<T>(args: string[], error: string): Promise<CliResponse<T>> {
-  return binderyJson<CliResponse<T>>(args, { error }, { maxBuffer: DASHBOARD_OUTPUT_LIMIT });
+  return binderyJson<CliResponse<T>>(args, { error }, { maxBuffer: CONTRACT_BUFFER_LIMIT });
 }
 
 async function resolveNoteActionPath(relative: string, status?: StatusInfo): Promise<string> {

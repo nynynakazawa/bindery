@@ -57,7 +57,7 @@ export async function runAbsoluteCommand(executable: string, args: string[], opt
       windowsHide: true,
       timeout: options.timeout ?? COMMAND_TIMEOUT_MS,
       maxBuffer: options.maxBuffer ?? MAX_OUTPUT_BYTES,
-      env: options.client ? { ...process.env, BINDERY_CLIENT: options.client } : undefined,
+      env: { ...process.env, PYTHONIOENCODING: "utf-8", ...(options.client ? { BINDERY_CLIENT: options.client } : {}) },
       encoding: "utf8",
     });
     // A CLI can reject arguments or a lease before consuming all of stdin.

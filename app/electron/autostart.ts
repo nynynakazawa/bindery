@@ -61,5 +61,8 @@ export async function setLoginItem(enabled: boolean): Promise<boolean> {
 }
 
 export function launchedAtLogin(argv: string[]): boolean {
-  return argv.includes(LOGIN_ARGUMENT) || (process.platform === "darwin" && app.isPackaged && app.getLoginItemSettings().wasOpenedAtLogin);
+  if (argv.includes(LOGIN_ARGUMENT)) return true;
+  if (process.platform !== "darwin" || !app.isPackaged) return false;
+  try { return app.getLoginItemSettings().wasOpenedAtLogin; }
+  catch { return false; }
 }

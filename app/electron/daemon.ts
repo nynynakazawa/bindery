@@ -67,6 +67,7 @@ export class DaemonSupervisor {
       const startedAt = Date.now();
       const child = spawn(executable, ["daemon", "--json"], {
         shell: false, windowsHide: true, stdio: ["pipe", "pipe", "ignore"],
+        env: { ...process.env, PYTHONIOENCODING: "utf-8" },
       });
       this.child = child;
       let external = false;
