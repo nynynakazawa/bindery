@@ -426,7 +426,7 @@ MCP 経由の書き込みは、リースに「最後に書いた内容の SHA-25
 - 対応クライアントの定義を、コードの分岐ではなく **レジストリ**（`bindery/clients_registry.py` の
   データ）に置きます。各項目は `id`、`label`、`group`（`major` / `other`）、検出方法
   （実行ファイル名、設定ディレクトリ）、設定ファイルの OS 別パス、書式（`mcpServers` JSON、
-  VS Code の `servers` JSON、Codex の TOML）、フック対応の有無を持ちます。
+  VS Code の `servers` JSON、Codex の TOML など。一覧は `clients_registry.FORMATS`）、フック対応の有無を持ちます。
 - 新しいクライアントへの対応は原則としてレジストリへの1項目の追加で済みます。書式の種類だけが
   コードです。
 - `major` は GUI で個別に表示し個別に権限を設定するクライアント（Claude Code、Codex、
@@ -722,8 +722,16 @@ bindery hook <client> [...]     # エージェントの Stop フック用。残�
 
 - レジストリの `id` は既存の CLI と GUI に合わせ、Claude Code は `claude`（調査表の `claude-code` ではない）です。
   codex-multi のアカウント（`codex:<name>`）は `BINDERY_CLIENT=codex` で登録し、Codex の権限に従います。
-- 書式は `mcpServers`、`servers`、`copilot`、`amp`、`context_servers`、`opencode`、`toml` の7種類です。
-  YAML（Continue、goose）、独自形式（Crush）、UI のみのクライアント、公式に確認できなかったものは
+- 書式は `mcpServers`、`servers`、`copilot`、`amp`、`context_servers`、`opencode`、`toml` に、
+  2026-12-20 の実機確認で `servers-notype`（Copilot for JetBrains）、`jan`（`active: true`）、
+  `5ire`（`key` と `isActive`）、`grok-community`（`mcp.servers` の配列を `id` で置き換え）、
+  `vibe-toml`（Mistral Vibe の `[[mcp_servers]]` のうち `name = "bindery"` の要素とその
+  `[mcp_servers.env]` だけを置き換え）を加えた12種類です。どの書式でも、既存の `bindery` 項目の置き換え、
+  他のキーの保持、読めないファイルの無変更、索引境界の継承は同じです。
+- OpenCode と Kilo Code は、同じディレクトリの候補ファイル（`opencode.json` / `opencode.jsonc`、
+  `kilo.jsonc` / `kilo.json` / `config.json`）のうち既にあるものを編集します（レジストリの `siblings`）。
+  Claude Code の `.claude.json` は `CLAUDE_CONFIG_DIR` に従います。
+- YAML（Continue、goose）、独自形式（Crush）、UI のみのクライアント、公式に確認できなかったものは
   `manual` とし、`bindery install <id>` で汎用の `mcpServers` JSON と手順を表示するだけで、推測した
   場所には書きません（`--write` で指定すると終了コード 2）。
 - コメントや末尾カンマを含む JSON（JSONC。Zed の `settings.json`、Kilo Code の `kilo.jsonc`）にも書き込めます。

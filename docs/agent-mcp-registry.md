@@ -1,34 +1,45 @@
 # MCP 対応エージェント／クライアントの登録方法一覧
 
-調査日: 2026-12-19。一次情報（公式ドキュメント、公式リポジトリの README・ソース）で確認できた事実だけを「確認済み」としています。
+調査日: 2026-12-19（文書調査）、2026-12-20（実機確認）。一次情報（公式ドキュメント、公式リポジトリの README・ソース、実際にインストールしたクライアントの挙動）で確認できた事実だけを「確認済み」としています。
 第三者記事にしか載っていない情報は「未確認」と書き、推測では埋めていません。
 未確認のクライアントへの登録は、汎用の `mcpServers` JSON（後述の「汎用形式」）に寄せる前提です。
+
+### 実機確認の方法（2026-12-20）
+
+- 環境: macOS の Mac mini 1台。無料で入手できるものだけを入れました（BoltAI は無料試用）。
+- CLI（OpenCode、Pi、Muse Code、Mistral Vibe、Grok CLI コミュニティ版、Claude Code）は `/tmp` 配下に入れ、`HOME`（と `XDG_CONFIG_HOME`、各ツールのインストール先の環境変数）を空の一時ディレクトリに向けて実行しました。各ツール自身の `mcp add` を実行し、作られたファイルのパスと中身を読んでいます。
+- GUI アプリ（Trae、VS Code、Jan、BoltAI、5ire、Cherry Studio、Msty、Raycast、Postman）は `/Applications` ではなく作業用ディレクトリにコピーし、可能なものはユーザーデータのディレクトリを分けて短時間起動しました。作られた設定ファイルを読み、必要ならアプリに同梱のソース（JavaScript バンドル、バイナリ内の文字列）でどのキーを読むかを確かめています。5ire では、この形で手書きしたファイルがアプリの再起動後も上書きされずに残ることを確かめました（UI に表示されるかまでは記録していません）。
+- 入手できなかったもの（PearAI の macOS 版）や、プラグインの zip だけを調べたもの（Copilot for JetBrains）は、ソースで確認したと明記しています。
+- 本文の [実機] は、この方法で確かめた項目です。[C] は公式文書・公式ソースで確認した項目です。
 
 ## 要約
 
 | 区分 | 件数 | 内訳 |
 |---|---:|---|
-| 確認済み（設定ファイルの場所と形式の両方を公式で確認） | 30 | Claude Code, Claude Desktop, Codex, ChatGPT desktop, Antigravity, Gemini CLI, Cursor, Grok Build, Devin Desktop/CLI（旧 Windsurf）, VS Code, Copilot CLI, Kilo Code, Continue, Zed, Junie, Kiro, Amazon Q（IDE）, Kimi Code, Qwen Code, Goose, Crush, Amp, Warp, LM Studio, mcphost, OpenHands, Factory Droid, Auggie, AnythingLLM, IBM Bob |
-| 一部未確認（形式は確認済み、パスか細部が未確認） | 9 | Visual Studio, Cline（拡張版のパス）, OpenCode（ファイルパス）, Tabnine（IDE 側）, Jan（OS別パス）, BoltAI（キー名）, Copilot for JetBrains/Xcode/Eclipse（パス）, Mistral Vibe（パス）, Grok CLI コミュニティ版（スキーマ） |
-| UI のみ（書き込める設定ファイルが公式に記載されていない） | 6 | JetBrains AI Assistant, Raycast, Cherry Studio, 5ire, Msty, Postman |
-| 未確認（公式情報を取得できなかった） | 5 | Trae, PearAI, Muse（Meta Muse Code と推定）, Pi, Sourcegraph Cody |
+| 確認済み（設定ファイルの場所と形式の両方を公式か実機で確認） | 43 | Claude Code, Claude Desktop, Codex, ChatGPT desktop, Antigravity, Gemini CLI, Cursor, Grok Build, Devin Desktop/CLI（旧 Windsurf）, VS Code, Copilot CLI, Kilo Code, Continue, Zed, Junie, Kiro, Amazon Q（IDE）, Kimi Code, Qwen Code, Goose, Crush, Amp, Warp, LM Studio, mcphost, OpenHands, Factory Droid, Auggie, AnythingLLM, IBM Bob, **OpenCode, Pi, Muse Code, Mistral Vibe, Grok CLI コミュニティ版, Trae, Cline（CLI と拡張）, Tabnine（CLI と IDE）, Jan, BoltAI, 5ire, Copilot for JetBrains（ソース確認）, PearAI（ソース確認、macOS 未インストール）** |
+| 一部未確認（形式は確認済み、パスか細部が未確認） | 2 | Visual Studio（stdio の書き方）, Copilot for Xcode / Eclipse（パス） |
+| UI のみ（書き込める設定ファイルがない） | 5 | JetBrains AI Assistant, Raycast, Cherry Studio, Msty, Postman（Raycast・Cherry Studio・Msty・Postman は実機で確認） |
+| 未確認（公式情報を取得できなかった） | 1 | Sourcegraph Cody |
 | MCP 非対応・ローカル stdio 非対応・終了・対象外 | 7 | Roo Code（2026-05-15 終了）, Void（設定が暗号化され書き込めない）, Aider（ネイティブ対応なし）, Perplexity Mac（ローカル stdio 不可と明記）, Replit Agent（リモートのみ）, Plandex（対応を確認できず）, Ollama 本体（MCP クライアントではない） |
-| **合計** | **57** | |
+| **合計** | **58** | 2026-12-19 版の 57 件から、Copilot for JetBrains を Xcode / Eclipse と分けて 1 件増えた |
+
+太字は 2026-12-20 の実機確認で「確認済み」に移したものです。Bindery が書き込む（`bindery install <id> --write`）のは確認済みのうち YAML・独自 DSL のもの（Continue, Goose, Crush）と mcphost を除いたクライアントです（`src/bindery/clients_registry.py`）。
 
 ### 設定形式の分類
 
 | 形式 | stdio サーバーのキー構造 | 該当 |
 |---|---|---|
-| A. `mcpServers` JSON（汎用形式） | `{"mcpServers":{"<name>":{"command":"…","args":[…],"env":{…}}}}` | Claude Code, Claude Desktop, Antigravity, Gemini CLI, Cursor, Devin, Kiro, Amazon Q, Junie, Kimi Code, Qwen Code, Warp, LM Studio, OpenHands, Factory Droid, Auggie, AnythingLLM, IBM Bob, Cline, Roo Code, Jan, Tabnine, JetBrains AI（貼り付け）, Trae（未確認） |
-| A'. `mcpServers` JSON の変種 | Copilot CLI は `"type":"local"` と `"tools":["*"]` を付ける。mcphost は `command` が配列で `environment` を使う（旧形式は A と同じ） | Copilot CLI, mcphost |
+| A. `mcpServers` JSON（汎用形式） | `{"mcpServers":{"<name>":{"command":"…","args":[…],"env":{…}}}}` | Claude Code, Claude Desktop, Antigravity, Gemini CLI, Cursor, Devin, Kiro, Amazon Q, Junie, Kimi Code, Qwen Code, Warp, LM Studio, OpenHands, Factory Droid, Auggie, AnythingLLM, IBM Bob, Cline, Roo Code, Tabnine（CLI と IDE）, Trae, Pi, Muse Code, BoltAI, PearAI, JetBrains AI（貼り付け）, Cherry Studio（取り込み） |
+| A'. `mcpServers` JSON の変種 | Copilot CLI は `"type":"local"` と `"tools":["*"]` を付ける。mcphost は `command` が配列で `environment` を使う（旧形式は A と同じ）。Jan は `"active": true` がないと起動しない。5ire は `"key"`（サーバー名と同じ）と `"isActive": true` を持つ | Copilot CLI, mcphost, Jan, 5ire |
 | B. `servers` JSON（`type` 必須） | `{"servers":{"<name>":{"type":"stdio","command":"…","args":[…],"env":{…}}}}` | VS Code, Visual Studio, Copilot for JetBrains/Xcode/Eclipse（`type` なし） |
 | C. ドット付きキーの JSON | `{"amp.mcpServers":{"<name>":{"command":…,"args":…,"env":…}}}` | Amp |
 | D. `context_servers` JSON | `{"context_servers":{"<name>":{"command":…,"args":…,"env":{}}}}` | Zed |
 | E. `mcp` JSON（`command` が配列、`environment` を使う） | `{"mcp":{"<name>":{"type":"local","command":["npx","…"],"environment":{…}}}}`。OpenCode V2 は `mcp.servers.<name>` と1段深い | OpenCode, Kilo Code。Crush の旧 JSON も `mcp` キーだが、`command` は文字列で `env` を使う |
-| F. TOML | `[mcp_servers.<name>]` に `command` / `args` / `env`。Mistral Vibe は `[[mcp_servers]]` の配列で `name` / `transport` を持つ | Codex, ChatGPT desktop, Grok Build, Mistral Vibe |
+| F. TOML | `[mcp_servers.<name>]` に `command` / `args` / `env`。Mistral Vibe は `[[mcp_servers]]` の配列で `name` / `transport` を持ち、`env` は直後の `[mcp_servers.env]` に書く | Codex, ChatGPT desktop, Grok Build, Mistral Vibe |
+| F'. リスト形式の JSON | `{"mcp":{"servers":[{"id":"<name>","label":"…","enabled":true,"transport":"stdio","command":"…","args":[…],"env":{…}}]}}` | Grok CLI コミュニティ版（grok-dev） |
 | G. YAML | Goose: `extensions.<name>` に `type: stdio` / `cmd` / `args` / `envs`。Continue: `mcpServers` が **リスト**で `name` が必須 | Goose, Continue |
 | H. 独自 DSL | `crushrc`（Bash 形式）に `mcp add <name> --command … --args … --env K V` と書く | Crush |
-| I. UI のみ | — | JetBrains AI Assistant, Raycast, Cherry Studio, 5ire, Msty, Postman |
+| I. UI のみ | — | JetBrains AI Assistant, Raycast, Cherry Studio, Msty, Postman |
 
 ### 2026年に起きた名称変更・統合（実装時に注意）
 
@@ -47,6 +58,9 @@
 - **Warp**: `~/.claude.json`、`.mcp.json`、`~/.codex/config.toml`、`.codex/config.toml`、`~/.agents/.mcp.json`、`.agents/.mcp.json` を読みます（自動起動はトグルを有効にしたときのみ）。
 - **Grok Build（CLI）**: `~/.claude.json`、`.cursor/mcp.json`、プロジェクトの `.mcp.json` を、`config.toml` より低い優先度で読みます。
 - **VS Code**: `.mcp.json`（ワークスペース直下）と `~/.copilot/mcp-config.json`（Copilot CLI と共有）も読みます。
+- **Trae**: 同じ `User/mcp.json` を、Trae のエージェントは `mcpServers` として、VS Code から受け継いだ層は `servers` として読みます [実機]。
+- **BoltAI**: `~/.cursor/mcp.json` も読みます [実機]。
+- **Copilot for JetBrains**: リポジトリ直下の `.mcp.json` と `.github/mcp.json` も読みます（プラグインのソース）。
 - **Visual Studio**: `.vscode/mcp.json` と `.cursor/mcp.json` も読みます。
 - **Continue**: `.continue/mcpServers/` に置いた Claude/Cursor/Cline 形式の JSON をそのまま読みます。
 
@@ -54,20 +68,18 @@
 
 ### Bindery の実装（フェーズ D）
 
-この表は `src/bindery/clients_registry.py` に取り込みました。設定ファイルの場所と形式を公式で確認できたものは
+この表は `src/bindery/clients_registry.py` に取り込みました。設定ファイルの場所と形式を公式か実機で確認できたものは
 `bindery install <id> --write` で書き込み、YAML・独自形式・UI のみ・未確認のものは汎用 JSON を表示するだけにしています
 （推測した場所には書きません）。Zed の `settings.json` や Kilo Code の `kilo.jsonc` のようなコメント・末尾カンマ付きの JSON（JSONC）は、
 コメントと書式を残したまま `bindery` の項目だけを書き換えます（`src/bindery/jsonc.py`）。詳しくは [cross-platform-daemon-design.md §13.6](cross-platform-daemon-design.md) を参照してください。
-以下は取り込み前の差分の記録です。
 
-### Bindery の現行実装との差分（参考）
+書き込みの決まり（形式によらず同じ）:
 
-`src/bindery/cli.py` の `_client_targets` は現在 claude / antigravity / codex / vscode / cursor の5つです。調査結果に照らすと次の点が関係します。
-
-- Antigravity のパス（`~/.gemini/config/mcp_config.json` と `.agents/mcp_config.json`）は公式ドキュメントと一致しています。
-- Cursor の公式スキーマ表では `"type":"stdio"` が必須とされています。例示には `type` がないので、付けておくのが安全です。
-- VS Code の既定プロファイルの `…/Code/User/mcp.json` は公式に明記されていません（profiles フォルダの位置だけが明記されています）。UI からは「MCP: Open User Configuration」で開きます。
-- Codex の登録で ChatGPT desktop もカバーされます。
+- 2回目以降の `install` は既存の `bindery` の項目を置き換え、同じファイルの他のキーと他のサーバーは残します。Mistral Vibe では `name = "bindery"` の `[[mcp_servers]]` とその `[mcp_servers.env]` だけを、Grok CLI コミュニティ版では `mcp.servers` のうち `id` が `bindery` の要素だけを置き換えます。
+- 読めないファイル、置き場所の形が違うファイル（`mcpServers` が配列、`mcp.servers` がオブジェクト、Vibe の `mcp_servers` がインライン配列など）は書き換えずにエラーにします。
+- `--include` / `--exclude` を指定しない再登録では、既存の項目に書かれていた範囲を引き継ぎます。
+- OpenCode は `opencode.json` があればそれを、なければ `opencode.jsonc` を編集します（`opencode mcp add` と同じ）。Kilo Code は `kilo.jsonc`、`kilo.json`、`config.json` の順で、すでにあるファイルを編集します。
+- Claude Code は `CLAUDE_CONFIG_DIR` があれば `$CLAUDE_CONFIG_DIR/.claude.json` に書きます。
 
 ---
 
@@ -77,7 +89,7 @@
 
 | id 候補 | 正式名称 | 状態 | 形式 | ユーザー全体の設定 | プロジェクト別の設定 | CLI 登録 | 規模 |
 |---|---|---|---|---|---|---|---|
-| `claude-code` | Claude Code | 確認済み | A | `~/.claude.json` | `.mcp.json` | `claude mcp add` | メジャー |
+| `claude` | Claude Code | 確認済み | A | `~/.claude.json`（`CLAUDE_CONFIG_DIR` があれば `$CLAUDE_CONFIG_DIR/.claude.json`、実機） | `.mcp.json` | `claude mcp add` | メジャー |
 | `claude-desktop` | Claude Desktop | 確認済み | A | OS別（下記） | なし | なし | メジャー |
 | `codex` | OpenAI Codex（CLI / IDE / アプリ） | 確認済み | F | `~/.codex/config.toml`（`$CODEX_HOME`） | `.codex/config.toml`（信頼済みのみ） | `codex mcp add` | メジャー |
 | `chatgpt-desktop` | ChatGPT desktop | 確認済み（Codex と共有） | F | `~/.codex/config.toml` | 同上 | `codex mcp add` | メジャー（codex に統合） |
@@ -86,25 +98,26 @@
 | `cursor` | Cursor（現 Grok Build エディタ） | 確認済み | A（`type` 必須と表記） | `~/.cursor/mcp.json` | `.cursor/mcp.json` | 未確認 | メジャー |
 | `grok-build` | Grok Build（xAI 公式 CLI、`grok`） | 確認済み | F | `~/.grok/config.toml` | `.grok/config.toml` | `grok mcp add` | メジャー |
 | `devin` | Devin Desktop（旧 Windsurf）/ Devin CLI | 確認済み | A | `~/.config/devin/mcp_config.json` | `.devin/mcp_config.json` | `devin mcp add` | メジャー |
-| `vscode` | Visual Studio Code（GitHub Copilot エージェントモード） | 確認済み（既定プロファイルのパスのみ未確認） | B | `<User>/mcp.json` | `.vscode/mcp.json` | `code --add-mcp` | メジャー |
+| `vscode` | Visual Studio Code（GitHub Copilot エージェントモード） | 確認済み（既定プロファイルのパスは実機） | B | `<User>/mcp.json` | `.vscode/mcp.json` | `code --add-mcp` | メジャー |
 | `copilot-cli` | GitHub Copilot CLI | 確認済み | A' | `~/.copilot/mcp-config.json`（`$COPILOT_HOME`） | `.mcp.json` / `.github/mcp.json` | `copilot mcp add` | メジャー |
 | `visual-studio` | Visual Studio 2022 17.14+ / 2026 | 一部未確認 | B | `%USERPROFILE%\.mcp.json` | `.mcp.json` ほか | なし | メジャー（Windows のみ） |
-| `copilot-jetbrains` 等 | Copilot for JetBrains / Xcode / Eclipse | 一部未確認 | B（`type` なし） | 未確認（UI から開く） | 未確認 | なし | マイナー |
-| `cline` | Cline（VS Code 拡張 / CLI） | 一部未確認 | A | CLI: `~/.cline/data/settings/cline_mcp_settings.json`。拡張版は未確認 | 未確認 | `cline mcp add` | メジャー |
-| `kilo-code` | Kilo Code | 確認済み | E | `~/.config/kilo/kilo.jsonc` | `kilo.jsonc` / `.kilo/kilo.jsonc` | `kilo mcp add`（対話式） | メジャー |
+| `copilot-jetbrains` | Copilot for JetBrains | 確認済み（プラグインのソース） | B（`type` なし） | `~/.config/github-copilot/intellij/mcp.json`（Windows は `%LOCALAPPDATA%\github-copilot\intellij\mcp.json`） | `.mcp.json` / `.github/mcp.json` | なし | マイナー |
+| `copilot-xcode-eclipse` | Copilot for Xcode / Eclipse | 一部未確認 | B（`type` なし） | 未確認（UI から開く） | 未確認 | なし | マイナー |
+| `cline` | Cline（VS Code 拡張 / CLI） | 確認済み（実機） | A | `~/.cline/data/settings/cline_mcp_settings.json`（CLI と拡張で共通） | なし | `cline mcp add` | メジャー |
+| `kilo-code` | Kilo Code | 確認済み | E | `~/.config/kilo/kilo.jsonc`（`kilo.json` / `config.json` があればそちら） | `kilo.jsonc` / `.kilo/kilo.jsonc` | `kilo mcp add`（対話式） | メジャー |
 | `continue` | Continue | 確認済み | G | `~/.continue/config.yaml` | `.continue/mcpServers/*.yaml\|json` | なし | メジャー |
 | `zed` | Zed | 確認済み | D | `~/.config/zed/settings.json` | `.zed/settings.json`（MCP 可否は未確認） | なし | メジャー |
 | `jetbrains-ai-assistant` | JetBrains AI Assistant | UI のみ | A（貼り付け） | UI（Global） | UI（Project） | なし | メジャー（UI のみ） |
 | `junie` | JetBrains Junie | 確認済み | A | `~/.junie/mcp/mcp.json` | `.junie/mcp/mcp.json` | なし（`--mcp-location`） | メジャー |
 | `kiro` | Kiro（IDE / `kiro-cli`） | 確認済み | A | `~/.kiro/settings/mcp.json` | `.kiro/settings/mcp.json` | `kiro-cli mcp add` | メジャー |
 | `amazon-q` | Amazon Q Developer（IDE プラグイン） | 確認済み | A | `~/.aws/amazonq/mcp.json`（旧形式、既定で有効） | `.amazonq/mcp.json` | なし（CLI は Kiro に移行） | メジャー |
-| `trae` | Trae（ByteDance） | 未確認 | A（推定） | 未確認 | `.trae/mcp.json`（未確認） | 未確認 | メジャー候補（汎用形式に寄せる） |
+| `trae` | Trae（ByteDance） | 確認済み（実機） | A | `<userData>/User/mcp.json`（OS 別、下記） | `.trae/mcp.json` | `trae --add-mcp`（`servers` 側に書く） | メジャー |
 | `roo-code` | Roo Code | 終了（2026-05-15） | A | 未確認 | `.roo/mcp.json` | なし | 対象外（旧版のみ） |
 | `void` | Void | 書き込み不可 | — | 暗号化された内部保存 | — | — | 対象外 |
-| `pearai` | PearAI | 未確認 | 未確認 | 未確認 | 未確認 | 未確認 | マイナー（汎用形式に寄せる） |
+| `pearai` | PearAI | 確認済み（ソース。macOS 版は入手できず未インストール） | A | `<userData>/User/globalStorage/pearai.pearai-roo-cline/settings/pearai_agent_mcp_settings.json` | なし | なし | マイナー |
 | `kimi-code` | Kimi Code CLI（Moonshot） | 確認済み | A | `~/.kimi-code/mcp.json`（`$KIMI_CODE_HOME`） | `.kimi-code/mcp.json` | `/mcp-config`（アプリ内コマンド） | マイナー |
 | `qwen-code` | Qwen Code | 確認済み | A | `~/.qwen/settings.json` | `.qwen/settings.json` | `qwen mcp add` | メジャー |
-| `opencode` | OpenCode | 一部未確認 | E | 未確認（`~/.config/opencode/opencode.json` とされる） | 未確認（`opencode.json` とされる） | `opencode mcp add [--global]` | メジャー |
+| `opencode` | OpenCode | 確認済み（実機、v1） | E | `~/.config/opencode/opencode.jsonc`（`opencode.json` があればそちら） | `opencode.json[c]`（文書） | `opencode mcp add` | メジャー |
 | `goose` | goose | 確認済み | G | `~/.config/goose/config.yaml` | なし | `goose configure`（対話式） | メジャー |
 | `crush` | Crush（Charmbracelet） | 確認済み | H（旧形式は E 相当） | `~/.config/crush/crushrc` | `.crushrc` / `crushrc` | なし | マイナー |
 | `amp` | Amp | 確認済み | C | `~/.config/amp/settings.json` | `.amp/settings.json` | `amp mcp add` | メジャー |
@@ -112,28 +125,29 @@
 | `lm-studio` | LM Studio | 確認済み | A | `~/.lmstudio/mcp.json` | なし | なし | メジャー |
 | `mcphost` | MCPHost（Ollama 連携ホスト） | 確認済み（アーカイブ済み） | A' | `~/.mcphost.yml` / `~/.mcphost.json` | なし（`--config`） | なし | マイナー |
 | `ollama` | Ollama 本体 | MCP クライアントではない（公式記述なし） | — | — | — | — | 対象外 |
-| `muse` | Muse（Meta Muse Code と推定） | 未確認 | 未確認 | 未確認 | 未確認 | 未確認 | マイナー（汎用形式に寄せる） |
+| `muse` | Muse Code（Meta） | 確認済み（実機） | A | `~/.config/muse/settings.json`（`$XDG_CONFIG_HOME`） | `<git root>/.mcp.json` | `muse mcp add --user` / `--project` | マイナー |
 | `aider` | Aider | ネイティブ MCP なし | — | — | — | — | 対象外 |
 | `openhands` | OpenHands CLI | 確認済み | A | `~/.openhands/mcp.json` | なし | `openhands mcp add` | マイナー |
 | `factory-droid` | Factory Droid | 確認済み | A | `~/.factory/mcp.json` | `.factory/mcp.json` | `droid mcp add` | メジャー |
 | `auggie` | Augment Code Auggie CLI | 確認済み | A | `~/.augment/settings.json` | `.augment/settings.json` | `auggie mcp add` | メジャー |
-| `tabnine` | Tabnine（CLI / IDE エージェント） | 一部未確認 | A | `~/.tabnine/agent/settings.json` | `.tabnine/agent/settings.json` | `tabnine mcp add` | マイナー |
+| `tabnine` | Tabnine CLI | 確認済み | A | `~/.tabnine/agent/settings.json` | `.tabnine/agent/settings.json` | `tabnine mcp add` | マイナー |
+| `tabnine-ide` | Tabnine（IDE エージェント） | 確認済み（公式文書） | A | `~/.tabnine/mcp_servers.json` | `.tabnine/mcp_servers.json` | なし | マイナー |
 | `anythingllm` | AnythingLLM Desktop | 確認済み | A | `<storage>/plugins/anythingllm_mcp_servers.json` | なし | なし | マイナー |
-| `jan` | Jan | 一部未確認 | A | `<Jan data>/mcp_config.json` | なし | `jan cli mcp add`（構文は未確認） | マイナー |
-| `boltai` | BoltAI（Mac） | 一部未確認 | 未確認（Claude/Cursor から取り込み可） | `~/.boltai/mcp.json` | なし | なし | マイナー |
-| `raycast` | Raycast AI | UI のみ | A（JSON 取り込み） | UI | なし | なし | マイナー |
-| `cherry-studio` | Cherry Studio | UI のみ | JSON 取り込み（スキーマは未確認） | UI | なし | なし | マイナー |
-| `5ire` | 5ire | UI のみ | 未確認 | UI | なし | なし | マイナー |
-| `msty` | Msty Studio | UI のみ | JSON 貼り付け | UI | なし | なし | マイナー |
-| `postman` | Postman | UI のみ（リクエスト単位） | — | UI | — | — | 対象外寄り |
+| `jan` | Jan | 確認済み（実機） | A'（`active`） | `<Jan data>/mcp_config.json`（OS 別、下記） | なし | なし | マイナー |
+| `boltai` | BoltAI（Mac） | 確認済み（実機） | A | `~/.boltai/mcp.json` | なし | なし | マイナー |
+| `raycast` | Raycast AI | UI のみ（実機） | A（JSON 取り込み） | UI | なし | なし | マイナー |
+| `cherry-studio` | Cherry Studio | UI のみ（実機） | A（JSON 取り込み） | UI（内部 DB） | なし | なし | マイナー |
+| `5ire` | 5ire | 確認済み（実機） | A'（`key` と `isActive`） | `<userData>/mcp.json`（OS 別、下記） | なし | なし | マイナー |
+| `msty` | Msty Studio | UI のみ（実機） | JSON 貼り付け | UI（内部 DB） | なし | なし | マイナー |
+| `postman` | Postman | UI のみ（実機、リクエスト単位） | — | UI | — | — | 対象外寄り |
 | `perplexity` | Perplexity（Mac） | ローカル stdio 不可（公式に明記） | — | — | — | — | 対象外 |
 | `replit` | Replit Agent | リモートのみ | — | — | — | — | 対象外 |
 | `sourcegraph-cody` | Sourcegraph Cody | 未確認（Enterprise 限定、機能フラグ制） | 未確認 | 未確認 | — | — | 対象外寄り |
 | `plandex` | Plandex | MCP 対応を確認できず | — | — | — | — | 対象外 |
-| `mistral-vibe` | Mistral Vibe CLI | 一部未確認 | F（`[[mcp_servers]]`） | 未確認（`~/.vibe/` と推定） | 未確認 | `vibe mcp add` | マイナー |
+| `mistral-vibe` | Mistral Vibe CLI | 確認済み（実機） | F（`[[mcp_servers]]`） | `~/.vibe/config.toml`（`$VIBE_HOME`） | `.vibe/config.toml`（文書） | `vibe mcp add` | マイナー |
 | `ibm-bob` | IBM Bob（Bob Shell / IDE） | 確認済み | A | `~/.bob/settings/mcp.json` | `.bob/mcp.json` | 未確認 | マイナー |
-| `grok-cli-community` | grok-cli（superagent-ai、非公式） | 一部未確認 | A | 未確認 | `.grok/settings.json` | 未確認 | マイナー |
-| `pi` | Pi coding agent | 未確認 | 未確認 | `~/.pi/agent/mcp.json`（第三者情報） | 未確認 | 未確認 | マイナー（汎用形式に寄せる） |
+| `grok-cli` | Grok CLI（grok-dev、非公式） | 確認済み（実機、同梱ソース） | F' | `~/.grok/user-settings.json` | なし（`.grok/settings.json` は MCP を持たない） | なし | マイナー |
+| `pi` | Pi coding agent | 確認済み（実機） | A | `~/.pi/agent/mcp.json` | `.pi/mcp.json`（信頼済みプロジェクトのみ） | `pi mcp add [--local]` | マイナー |
 
 ### 汎用形式（未確認のクライアントの登録先）
 
@@ -160,13 +174,14 @@
 各項目の印: [C] は公式ソースで確認済み、[未確認] は公式で確認できなかったもの。
 
 ### Claude Code — `claude-code`
-- 場所 [C]: `local`（既定）と `user` スコープはどちらも `~/.claude.json`、`project` スコープは `<project>/.mcp.json`。OS による違いの記載はありません。`CLAUDE_CONFIG_DIR` で `~/.claude` の位置は変わりますが、`~/.claude.json` も一緒に移るかは [未確認] です。
+- 場所 [C]: `local`（既定）と `user` スコープはどちらも `~/.claude.json`、`project` スコープは `<project>/.mcp.json`。OS による違いの記載はありません。
+- `CLAUDE_CONFIG_DIR` [実機]: 設定すると `.claude.json` もそのディレクトリの中に移ります（`CLAUDE_CONFIG_DIR=/tmp/x claude mcp add …` は `/tmp/x/.claude.json` に書いた）。Bindery も同じ場所に書きます。
 - 形式 [C]: `mcpServers`。stdio に `type` は不要です。`${VAR}` と `${VAR:-default}` は展開されます。
   ```json
   {"mcpServers":{"name":{"command":"npx","args":["-y","pkg"],"env":{"KEY":"value"}}}}
   ```
 - CLI [C]: `claude mcp add [--transport stdio] [-e KEY=val] [-s local|project|user] <name> -- <command> [args...]`、`claude mcp add-json <name> '<json>'`
-- 検知: 実行ファイル `claude`、`~/.claude/`、`~/.claude.json`
+- 検知: 実行ファイル `claude`、`~/.claude/`（`CLAUDE_CONFIG_DIR`）、`~/.claude.json`
 - 出典: https://code.claude.com/docs/en/mcp , https://code.claude.com/docs/en/env-vars
 
 ### Claude Desktop — `claude-desktop`
@@ -229,7 +244,7 @@
   ```
 - CLI [C]: `grok mcp add <name> [--scope project] -- <command> [args...]`
 - 検知 [C]: 実行ファイル `grok`、`~/.grok/`。非公式版と実行ファイル名が衝突するので、判定は `~/.grok/config.toml` の有無で行います。
-- 非公式版の設定: `.grok/settings.json` の `mcpServers`（README で確認、詳細なスキーマは [未確認]）
+- 非公式版の設定: `~/.grok/user-settings.json` の `mcp.servers`（配列）。詳しくは「Grok CLI コミュニティ版」を参照。
 - 出典: https://docs.grok.com/build/features/mcp-servers , https://github.com/xai-org/grok-build , https://github.com/superagent-ai/grok-cli
 
 ### Devin Desktop（旧 Windsurf）/ Devin CLI — `devin`（別名 `windsurf`）
@@ -250,7 +265,8 @@
   2. ユーザープロファイルの `mcp.json`（`servers`、「MCP: Open User Configuration」で開く）
   3. ワークスペース直下の `.mcp.json`（`mcpServers`、Copilot の移植用形式）
   4. `$COPILOT_HOME/mcp-config.json`、未設定なら `~/.copilot/mcp-config.json`（`mcpServers`、Copilot CLI と共有）
-- プロファイルの場所 [C]: `%APPDATA%\Code\User\profiles`、`~/Library/Application Support/Code/User/profiles`、`~/.config/Code/User/profiles`（Insiders 版は `Code - Insiders`）。既定プロファイルの `…/Code/User/mcp.json` は [未確認]（第三者情報のみ）。
+- プロファイルの場所 [C]: `%APPDATA%\Code\User\profiles`、`~/Library/Application Support/Code/User/profiles`、`~/.config/Code/User/profiles`（Insiders 版は `Code - Insiders`）。既定プロファイルは `…/Code/User/mcp.json` です [実機]（VS Code 1.151.1 の `code --add-mcp` が `~/Library/Application Support/Code/User/mcp.json` に `{"servers":{…"type":"stdio"…},"inputs":[]}` を書いた）。
+- 今後の変更: 新しい VS Code / Copilot は `~/.copilot/mcp-config.json` も読みます。プロファイルの `mcp.json` を 2027-02 に廃止するという話がありますが、公式の告知は確認していません。
 - 形式 [C]: B。`type` と `command` が必須です。`envFile` と `inputs` は `.vscode/mcp.json` とユーザー設定でのみ使え、`.mcp.json` では使えません。
   ```json
   {"servers":{"playwright":{"type":"stdio","command":"npx","args":["-y","@playwright/mcp@latest"]}}}
@@ -275,14 +291,16 @@
 - 検知: `devenv.exe` [未確認]
 - 出典: https://learn.microsoft.com/en-us/visualstudio/ide/mcp-servers
 
-### Copilot for JetBrains / Xcode / Eclipse — `copilot-jetbrains` / `copilot-xcode` / `copilot-eclipse`
+### Copilot for JetBrains — `copilot-jetbrains`、Copilot for Xcode / Eclipse — `copilot-xcode-eclipse`
 - 形式 [C]: B。stdio は `type` なしで書きます。例: `{"servers":{"memory":{"command":"npx","args":["-y","@modelcontextprotocol/server-memory"]}}}`
-- 場所: 各プラグインの UI から開く `mcp.json`。ディスク上のパスは [未確認] なので、ユーザーに案内する方式にします。
+- JetBrains の場所（プラグイン 1.23.0-253 の zip を調査）: macOS/Linux は `~/.config/github-copilot/intellij/mcp.json`、Windows は `%LOCALAPPDATA%\github-copilot\intellij\mcp.json`。トップレベルは `servers` で、ない場合は「No 'servers' section found in mcp.json」と出します。リポジトリ直下の `.mcp.json` と `.github/mcp.json` も読みます。IDE に入れての動作確認はしていません。Bindery は `type` を付けずに書きます。
+- Xcode / Eclipse: 各プラグインの UI から開く `mcp.json`。ディスク上のパスは [未確認]（Xcode は検証機に入っておらず、Eclipse のプラグインは調べていない）なので、JSON を表示して手で貼ってもらいます。
 - 出典: https://docs.github.com/en/copilot/how-tos/provide-context/use-mcp/extend-copilot-chat-with-mcp
 
 ### Cline — `cline`
 - CLI 版 [C]: `~/.cline/data/settings/cline_mcp_settings.json`。`CLINE_MCP_SETTINGS_PATH` で変更でき、ベースディレクトリは `CLINE_DIR` か `--config` で変わります。
-- VS Code 拡張版: 公式ドキュメントは UI の手順しか書いていません。広く知られている `<VS Code user dir>/globalStorage/saoudrizwan.claude-dev/settings/cline_mcp_settings.json` は [未確認] です。4.0.0 の CHANGELOG に「共有設定ファイルへ移行」とあり、現在の場所は [未確認] です。
+- VS Code 拡張版 [実機]: 隔離した VS Code に拡張 4.1.30 を入れ、同梱のソースを読みました。MCP 設定の場所は `CLINE_MCP_SETTINGS_PATH`、なければ `CLINE_DATA_DIR/settings/cline_mcp_settings.json`、なければ `(CLINE_DIR か ~/.cline)/data/settings/cline_mcp_settings.json` で、CLI と同じファイルです。旧来の `<VS Code user dir>/globalStorage/saoudrizwan.claude-dev/settings/cline_mcp_settings.json` と `~/Documents/Cline/MCP/cline_mcp_settings.json` は移行元として読まれます。
+- Bindery は `CLINE_DIR` だけに従います。`CLINE_MCP_SETTINGS_PATH` や `CLINE_DATA_DIR` を使っている場合は、表示される JSON を手で貼ってください。
 - 形式 [C]: A。自動承認のキーは `autoApprove` です。stdio には `type` を付けません。
   ```json
   {"mcpServers":{"local-server":{"command":"node","args":["/path/to/server.js"],"env":{"API_KEY":"…"},"disabled":false,"autoApprove":[]}}}
@@ -298,7 +316,7 @@
 - 出典: https://github.com/RooCodeInc/Roo-Code , https://roocodeinc.github.io/Roo-Code/features/mcp/using-mcp-in-roo
 
 ### Kilo Code — `kilo-code`
-- 場所 [C]: グローバルは `~/.config/kilo/kilo.jsonc`（`kilo.json` または `config.json` でも可）。プロジェクトは `kilo.jsonc` / `kilo.json` / `.kilo/kilo.jsonc`。v5 系の旧ファイル `mcp_settings.json` / `.kilocode/mcp.json` は初回起動時に移行されます（旧パスの詳細は [未確認]）。
+- 場所 [C]: グローバルは `~/.config/kilo/kilo.jsonc`（`kilo.json` または `config.json` でも可）。Bindery は `kilo.jsonc`、`kilo.json`、`config.json` の順に、すでにあるファイルを編集し、どれもなければ `kilo.jsonc` を作ります（この順は文書の記載順で、Kilo 自身の `mcp add` で確かめたものではありません）。プロジェクトは `kilo.jsonc` / `kilo.json` / `.kilo/kilo.jsonc`。v5 系の旧ファイル `mcp_settings.json` / `.kilocode/mcp.json` は初回起動時に移行されます（旧パスの詳細は [未確認]）。
 - 形式 [C]: E。`timeout` の単位はミリ秒です。
   ```json
   {"mcp":{"my-local-server":{"type":"local","command":["node","/path/to/server.js"],"environment":{"API_KEY":"…"},"enabled":true}}}
@@ -359,19 +377,21 @@
 - 検知: `~/.aws/amazonq/`
 - 出典: https://docs.aws.amazon.com/amazonq/latest/qdeveloper-ug/mcp-ide.html , https://kiro.dev/docs/upgrade-guides/migrating-from-q/
 
-### Trae — `trae`（未確認）
-- 公式ドキュメント（docs.trae.ai）はクライアント側で描画されるため取得できませんでした。
-- 第三者情報 [未確認]: プロジェクトの `.trae/mcp.json`（「Enable Project MCP」の設定が必要）。キーは `mcpServers` とされます。グローバルのパスは情報源によって食い違います。
-- 登録方針: 汎用形式 A に寄せます。書き込み先を確定できないので、UI での貼り付けを案内します。
+### Trae — `trae`
+- 場所 [実機]（Trae 3.6.38 の公式 dmg）: ユーザーは `<userData>/User/mcp.json`。macOS は `~/Library/Application Support/Trae/User/mcp.json`、Linux は `~/.config/Trae/User/mcp.json`、Windows は `%APPDATA%\Trae\User\mcp.json`。プロジェクトは `.trae/mcp.json`。
+- 形式 [実機]: Trae のエージェントは、このファイルとワークスペースの `.trae/mcp.json` からトップレベルの `mcpServers` を読みます（同梱ソース）。一方、VS Code から受け継いだ層は同じファイルの `servers` を読み、`trae --add-mcp` は `{"servers":{…"type":"stdio"…},"inputs":[]}` を書きました。
+- 登録方針: Bindery は `mcpServers` に書き、`servers` など他のキーは残します。
+- 検知: `Trae.app`、上記のディレクトリ。
 
 ### Void — `void`（対象外）
 - [C]: 現行の Void Desktop は MCP 設定を Electron の `safeStorage` で暗号化して保存し、他のアプリから取り込む方式です。外部から書き込める設定ファイルはありません。旧エディタは `voideditor/void-legacy` に残っています。
 - 出典: https://github.com/voideditor/void
 
-### PearAI — `pearai`（未確認）
-- [C]: サイトは稼働中で、エージェントは「Powered by Roo Code / Cline」と書かれています。MCP の公式ドキュメントは見つかりませんでした。
-- 登録方針: 汎用形式 A に寄せます。
-- 出典: https://trypear.ai/
+### PearAI — `pearai`
+- macOS 版を入手できませんでした（GitHub のリリースは Linux 版のみ、サイトのダウンロードはアカウントが必要）。そのためソースで確認しています。インストールしての確認はしていません。
+- [C]: `trypear/pearai-app` の product.json で `nameLong` が `PearAI`、`dataFolderName` が `.pearai`。エージェント拡張 `trypear/PearAI-Roo-Code` の `GlobalFileNames.mcpSettings` が `pearai_agent_mcp_settings.json` で、拡張の globalStorage の `settings/` に置かれます。形式は `{"mcpServers":{…}}`。
+- 場所: macOS は `~/Library/Application Support/PearAI/User/globalStorage/pearai.pearai-roo-cline/settings/pearai_agent_mcp_settings.json`、Linux は `~/.config/PearAI/User/globalStorage/…`、Windows は `%APPDATA%\PearAI\User\globalStorage\…`。globalStorage のフォルダ名は、VS Code の流儀どおり拡張 ID を小文字にしたものとしています。
+- 出典: https://github.com/trypear/pearai-app , https://github.com/trypear/PearAI-Roo-Code
 
 ### Kimi Code CLI（Moonshot）— `kimi-code`
 - 状態 [C]: 旧 `MoonshotAI/kimi-cli` は「no longer maintained」で、Kimi Code CLI へ移行しました。
@@ -389,13 +409,14 @@
 - 出典: https://github.com/QwenLM/qwen-code/blob/main/docs/users/features/mcp.md
 
 ### OpenCode — `opencode`
-- 形式 [C]: E。現行の V2 では `mcp.servers.<name>` の下に置き、V1 では `mcp.<name>` の直下に置きます。
+- 実機 [実機]（OpenCode 1.19.6、npm の `opencode-ai`）: `opencode mcp add bindery --env K=V -- cmd args` はグローバルの `~/.config/opencode/opencode.jsonc` を作り（`$schema` 付き）、`{"mcp":{"bindery":{"type":"local","command":[…],"environment":{…}}}}` を書きました（V1 のフラットな形）。`~/.config/opencode/opencode.json` がすでにあれば、コメントを残したままそちらを編集します。v1 に `--global` はありません（`--global` と `mcp.servers` は V2 の文書の記述）。
+- 形式 [C]: E。現行の V2 の文書では `mcp.servers.<name>` の下に置き、V1 では `mcp.<name>` の直下に置きます。Bindery は実機で確認した V1 の形で書きます。
   ```jsonc
-  {"$schema":"https://opencode.ai/config.json","mcp":{"servers":{"everything":{"type":"local","command":["npx","-y","@modelcontextprotocol/server-everything"],"environment":{"MCP_API_KEY":"{env:MCP_API_KEY}"}}}}}
+  {"$schema":"https://opencode.ai/config.json","mcp":{"bindery":{"type":"local","command":["/path/to/bindery","--vault","/path/to/vault","serve"],"environment":{},"enabled":true}}}
   ```
-- CLI [C]: `opencode mcp add <name> [--env K=V] [--global] -- <cmd...>`（`--global` がなければプロジェクトに書き込む）
-- 場所: [未確認]（設定ドキュメントが時間切れで取得できず）。一般には `~/.config/opencode/opencode.json[c]` とプロジェクトの `opencode.json[c]` とされます。
-- 登録方針: V1 と V2 でスキーマが違うので、`opencode mcp add` を使うのが安全です。
+- 場所: グローバルは上記。プロジェクトはルートの `opencode.json[c]`（文書。v1 の `mcp add` はここには書かない）。Bindery の `--local` は `opencode.json`（`opencode.jsonc` があればそちら）に書きます。
+- 検知: 実行ファイル `opencode`、`~/.config/opencode/`
+- Tabnine CLI の後継として、Tabnine の OpenCode プラグイン（`~/.tabnine/opencode/config/opencode.json`）が案内されています。Bindery はこのファイルには書きません。
 - 出典: https://opencode.ai/docs/mcp-servers.md , https://opencode.ai/v1/docs/mcp-servers.md
 
 ### goose — `goose`
@@ -447,10 +468,11 @@
 - Ollama 本体: 公式ドキュメントに MCP クライアント機能の記載はありません（記載が見つからなかったのであり、公式に否定されているわけではない）。登録先にはしません。
 - 出典: https://github.com/mark3labs/mcphost
 
-### Muse — `muse`（未確認）
-- Meta の Muse Code CLI（実行ファイル `muse`）が最有力の候補です。公式ページ（dev.meta.ai/docs/muse-code）は3回とも接続を拒否され、取得できませんでした。
-- 第三者情報は食い違っています（`~/.config/muse/settings.json` の `mcp_servers` とする説と、`mcpServers` とする説がある）。すべて [未確認] です。
-- 登録方針: 汎用形式 A に寄せるか、公式を確認できるまで対象外にします。
+### Muse Code（Meta）— `muse`
+- 実機 [実機]（Muse Code 1.5.1、dev.meta.ai のインストーラーを `MUSE_INSTALL_DIR` で隔離）: `muse mcp add --user` は `~/.config/muse/settings.json`（`$XDG_CONFIG_HOME/muse/settings.json`）に `{"mcpServers":{"bindery":{"type":"stdio","command","args","env"}},"schema_version":1}` を書きました。`--project` は `<git root>/.mcp.json` に同じ形で書きます。
+- `schema_version` も `type` もない手書きのファイルも読まれます（`muse mcp list --json` に出る）。Bindery は `type` を付けずに書きます。
+- Windows のパスは確認していないので、Bindery は macOS と Linux だけで書き込みます。
+- 検知: 実行ファイル `muse`、`~/.config/muse/`
 
 ### Aider — `aider`（対象外）
 - 公式ドキュメントと変更履歴（v0.86.1 まで）に MCP の記載はありません。ネイティブ対応の PR #5694 はマージされずにクローズされています。
@@ -470,9 +492,9 @@
 - [C]: `~/.augment/settings.json`、`.augment/settings.json`、`.augment/settings.local.json`。形式は A。CLI は `auggie mcp add <name> --command … --args "…" --env K=V`。IDE 拡張版の設定は [未確認]。
 - 出典: https://docs.augmentcode.com/cli/integrations
 
-### Tabnine — `tabnine`
-- CLI 版 [C]: ユーザーは `~/.tabnine/agent/settings.json`、ワークスペースは `.tabnine/agent/settings.json`。システム全体は `/Library/Application Support/TabnineCli/settings.json`（macOS）または `/etc/tabnine-cli/settings.json`（Linux）。形式は A。CLI は `tabnine mcp add`。
-- IDE エージェントの `~/.tabnine/mcp_servers.json` / `.tabnine/mcp_servers.json` は [未確認]（公式内で記述が食い違う）。
+### Tabnine — `tabnine`（CLI）、`tabnine-ide`（IDE エージェント）
+- CLI 版 [C]: ユーザーは `~/.tabnine/agent/settings.json`、ワークスペースは `.tabnine/agent/settings.json`。システム全体は `/Library/Application Support/TabnineCli/settings.json`（macOS）または `/etc/tabnine-cli/settings.json`（Linux）。形式は A。CLI は `tabnine mcp add`。CLI は 2026-12-31 まで保守のみで、後継は OpenCode のプラグイン（`~/.tabnine/opencode/config/opencode.json`）です。
+- IDE エージェント [C]（2026-12-20 に公式の mcp-server-config.md を取得）: `~/.tabnine/mcp_servers.json` と `.tabnine/mcp_servers.json`。形式は A で、`env` の中の `$VAR` / `${VAR}` は展開されます。VS Code 拡張 3.335.0 は入れましたが、エージェント本体は実行時にダウンロードされるため、ファイルを読む動作までは確かめていません。
 - 出典: https://docs.tabnine.com/main/getting-started/tabnine-cli/features/mcp-server-config
 
 ### AnythingLLM Desktop — `anythingllm`
@@ -480,20 +502,24 @@
 - 出典: https://docs.useanything.com/mcp-compatibility/overview , https://docs.useanything.com/installation-desktop/storage
 
 ### Jan — `jan`
-- [C]: Jan のデータフォルダにある `mcp_config.json`。形式は A（`active` フラグあり、ソースで確認）。
-- データフォルダの OS 別パスは公式内で食い違っているため [未確認] です（macOS は `~/Library/Application Support/Jan/data` とされる）。
+- [実機]（Jan 0.8.8）: 起動すると `~/Library/Application Support/Jan/data/mcp_config.json` が作られ、`{"mcpServers":{…,"active":false},"mcpSettings":{…}}` の形でした。Linux は `~/.local/share/Jan/data`、Windows は `%APPDATA%\Jan\data`（公式文書）。
+- 形式: A に `"active": true` を足したもの（`false` のサーバーは起動しない）。Bindery は `active: true` を付けて書き、`mcpSettings` などは残します。編集後はアプリの再起動が必要です。
 - 出典: https://www.jan.ai/docs/agent/mcp , https://github.com/janhq/jan/blob/main/src-tauri/src/core/mcp/constants.rs
 
 ### BoltAI — `boltai`
-- [C]: `~/.boltai/mcp.json`（v1.34 以降）。Claude Desktop と Cursor の設定を取り込めます。トップレベルのキーは [未確認] です。
+- [実機]（BoltAI 3.2.0、無料試用）: `~/.boltai/mcp.json`、トップレベルは `mcpServers`（バイナリ内の文字列「Local MCP Servers (~/.boltai/mcp.json)」）。`~/.cursor/mcp.json` も読みます。macOS 専用です。
 - 出典: https://boltai.com/docs/plugins/mcp-servers
 
+### 5ire — `5ire`
+- [実機]（5ire 0.15.4、起動と同梱ソース）: 設定は `<userData>/mcp.json`。macOS は `~/Library/Application Support/5ire/mcp.json`、Linux は `~/.config/5ire/mcp.json`、Windows は `%APPDATA%\5ire\mcp.json`。
+- 形式: `{"mcpServers":{"bindery":{…,"key":"bindery","isActive":true}}}`。この形で手書きしたファイルは、アプリを再起動しても上書きされずに残りました。
+- 出典: https://github.com/nanbingxyz/5ire
+
 ### UI のみのクライアント
-- **Raycast** — `raycast`: 「Install MCP Server」「Manage MCP Servers」「Import MCP Servers」（`mcpServers` JSON を取り込む）。https://manual.raycast.com/ai/model-context-protocol
-- **Cherry Studio** — `cherry-studio`: Settings → MCP → 追加、または JSON から取り込み。https://cherryai.com.cn/docs/zh-cn/advanced-basic/extensions/mcp/
-- **5ire** — `5ire`: Tools → New。`{userData}/mcp.json` は [未確認]。https://github.com/nanbingxyz/5ire
-- **Msty Studio** — `msty`: Toolbox → Add New Tool → STDIO / JSON。https://docs.msty.ai/studio/toolbox/tools
-- **Postman** — `postman`: リクエスト単位の MCP クライアントで、エージェント用の登録簿はありません。https://learning.postman.com/docs/postman-ai/mcp-requests/create
+- **Raycast** — `raycast`: 「Install MCP Server」「Manage MCP Servers」「Import MCP Servers」（`mcpServers` JSON を取り込む）。起動しても MCP の設定ファイルは作られませんでした [実機]。https://manual.raycast.com/ai/model-context-protocol
+- **Cherry Studio** — `cherry-studio`: MCP サーバーは内部の SQLite に保存されます [実機]（2.2.8）。Settings → MCP → JSON から取り込み。取り込みのスキーマは `{"mcpServers":{"<name>":{"command","args","env","type"?}}}` で、余計なキーは受け付けません。https://cherryai.com.cn/docs/zh-cn/advanced-basic/extensions/mcp/
+- **Msty Studio** — `msty`: Toolbox → Add New Tool → STDIO / JSON。設定は内部 DB にあり、設定ファイルはありません [実機]。https://docs.msty.ai/studio/toolbox/tools
+- **Postman** — `postman`: リクエスト単位の MCP クライアントで、エージェント用の登録簿も設定ファイルもありません [実機]。https://learning.postman.com/docs/postman-ai/mcp-requests/create
 
 ### ローカル stdio 非対応・終了・対象外
 - **Perplexity（Mac）**: 公式に「The Perplexity Mac app doesn't currently support adding your own local (command-based) MCP servers.」とあります。https://www.perplexity.ai/help-center/en/articles/11502712-local-and-remote-mcps-for-perplexity
@@ -501,10 +527,32 @@
 - **Sourcegraph Cody**: Free/Pro は 2025-07-23 に終了し、Enterprise のみ残っています。ローカル MCP は機能フラグで有効にしますが、設定キーは [未確認] です。https://sourcegraph.com/changelog/mcp-context-gathering
 - **Plandex**: MCP 対応を確認できませんでした（否定の記述も見つけていません）。クラウド版は 2025-10 から新規受付を停止しています。
 
+### Mistral Vibe CLI — `mistral-vibe`
+- [実機]（mistral-vibe 3.2.7、`uv tool` で隔離）: `vibe mcp add bindery --transport stdio --command X --arg Y --env K=V` は `~/.vibe/config.toml` に次を書きました。`$VIBE_HOME` で `~/.vibe` を移せます。プロジェクトの `./.vibe/config.toml` は文書の記載です。
+  ```toml
+  [[mcp_servers]]
+  name = "bindery"
+  transport = "stdio"
+  command = "X"
+  args = ["Y"]
+
+  [mcp_servers.env]
+  K = "V"
+  ```
+- Bindery は `name = "bindery"` の要素（直後の `[mcp_servers.env]` を含む）だけを置き換え、他のサーバーとコメントは残します。
+- 出典: https://docs.mistral.ai/vibe/code/cli/mcp-servers
+
+### Grok CLI コミュニティ版（grok-dev）— `grok-cli`
+- [実機]（npm の `grok-dev` 1.1.7、実行に bun が必要）: 同梱の `dist/utils/settings.js` で、ユーザー設定は `~/.grok/user-settings.json`、MCP サーバーは `settings.mcp.servers` の**配列**、各要素は `{id,label,enabled,transport:"stdio",command,args,env,cwd}` です。プロジェクトの `.grok/settings.json` は MCP を持ちません（モデル・サンドボックス・LSP のみ）。
+- 検知: 実行ファイル名が公式 Grok Build（`grok`）と同じなので、`~/.grok/user-settings.json` の有無で判定します。公式版は `~/.grok/config.toml` で判定します。
+- 出典: https://github.com/superagent-ai/grok-cli
+
+### Pi coding agent — `pi`
+- [実機]（`@earendil-works/pi-coding-agent` 1.10.0）: `pi mcp add` は `~/.pi/agent/mcp.json` に `{"mcpServers":{"bindery":{"command","args","env"}}}` を書きました。`--local` は `.pi/mcp.json` に書きます（信頼済みプロジェクトのみ）。
+- 検知: 実行ファイル `pi`、`~/.pi/agent/`
+
 ### その他（候補）
-- **Mistral Vibe CLI** — `mistral-vibe`: ユーザーの `config.toml` に `[[mcp_servers]]`（`name`、`transport="stdio"`、`command`、`args`、`env`）を書きます。CLI は `vibe mcp add`。ファイルのパス（`~/.vibe/` と推定）は [未確認]。https://docs.mistral.ai/vibe/code/cli/mcp-servers
 - **IBM Bob** — `ibm-bob`: `~/.bob/settings/mcp.json`、`.bob/mcp.json`、`mcpServers` [C]。https://bob.ibm.com/docs/shell/configuration/mcp/mcp-bobshell
-- **Pi coding agent** — `pi`: `~/.pi/agent/mcp.json`（第三者情報のみ、[未確認]）
 - 未調査の候補: JetBrains Air, LibreChat（`librechat.yaml`）, Open WebUI, Letta, Snowflake Cortex Code, MCPJam, Docker（`sbx mcp add`）
 - modelcontextprotocol.io/clients は現在トップページへリダイレクトされます。クライアントの一覧は https://modelcontextprotocol.io/extensions/client-matrix.md にあります。
 
@@ -512,11 +560,19 @@
 
 ## 残っている未確認事項
 
-- VS Code の既定プロファイルの `mcp.json` のパス（公式にはプロファイルフォルダの位置しかない）
-- Cline の VS Code 拡張版のファイルパス（4.0 で共有設定ファイルへ移行済み）
-- OpenCode の設定ファイルのパス、および V1/V2 の見分け方
-- Devin Desktop の旧パス（`~/.codeium/mcp_config.json` と `~/.codeium/windsurf/mcp_config.json` のどちらか）
-- `CLAUDE_CONFIG_DIR` で `~/.claude.json` も移動するか
-- Trae、PearAI、Muse、Pi の設定のすべて
-- アプリのバンドル名（`Cursor.app`、`Claude.app`、`Zed.app`、`Warp.app`、`LM Studio.app` など）
+2026-12-20 の実機確認のあとも残っているものと、その理由です。
+
+- Visual Studio の stdio の書き方（Windows 専用で、Windows 機がない）
+- Copilot for Xcode / Eclipse の `mcp.json` の場所（Xcode は検証機に入っておらず、Apple アカウントと大きなダウンロードが要る。Eclipse のプラグインは未調査）
+- Copilot for JetBrains を IDE に入れての動作（プラグインの zip を読んだだけ）
+- PearAI を macOS に入れての確認（macOS 版を入手できない）
+- Tabnine IDE エージェントが `~/.tabnine/mcp_servers.json` を読む動作（エージェント本体が実行時にダウンロードされる）
+- Kilo Code が `kilo.jsonc` / `kilo.json` / `config.json` のどれを優先して編集するか（文書の記載順で実装）
+- Muse Code と Pi の Windows でのパス
+- Sourcegraph Cody（Enterprise 限定の有料製品）
+- JetBrains AI Assistant（有料プラグイン。文書では UI のみ）
+- Devin Desktop の旧パス（`~/.codeium/mcp_config.json` と `~/.codeium/windsurf/mcp_config.json` のどちらか。Devin Desktop は未インストール。現行のパスは登録済み）
 - Cursor から Grok Build への改名の一次ソース（ドキュメントのリダイレクトは確認済み）
+- VS Code がプロファイルの `mcp.json` を廃止するという話（公式の告知は未確認）
+
+アプリのバンドル名は `Trae.app`、`Jan.app`、`BoltAI.app`、`Cherry Studio.app`、`5ire.app`、`Msty.app`、`Raycast.app`、`Postman.app`、`Visual Studio Code.app`、`Claude.app` を実機で、`Zed.app`、`Warp.app`、`LM Studio.app`、`Devin.app`、`Kiro.app` を Homebrew cask の定義で確認しました。

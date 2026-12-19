@@ -657,9 +657,12 @@ setting changes.
 `bindery install` knows the MCP clients listed in
 [docs/agent-mcp-registry.md](docs/agent-mcp-registry.md): Claude Code and
 Desktop, Codex, Antigravity, Gemini CLI, Cursor, VS Code, Copilot CLI, Devin,
-Kiro, Junie, Qwen Code, Amp, Warp, Zed, and more. `bindery install <id> --write`
+Kiro, Junie, Qwen Code, Amp, Warp, Zed, OpenCode, Kilo Code, Cline, Trae,
+Mistral Vibe, Jan, 5ire, and more. `bindery install <id> --write`
 writes that client's file in its own format - including JSON with comments, such
-as Zed's `settings.json`, whose comments and other settings are kept; clients whose configuration Bindery
+as Zed's `settings.json`, whose comments and other settings are kept, and TOML or
+list-shaped server tables (Mistral Vibe, the community Grok CLI), where only
+Bindery's own entry is replaced; clients whose configuration Bindery
 cannot write safely (YAML files, settings only in the app, or details that could
 not be confirmed) get the JSON to paste instead. Every registration sets
 `BINDERY_CLIENT=<id>` so the server knows who is calling.
@@ -699,7 +702,7 @@ restart, and also hides it from the tool list. Settings live in
 
 | Client | File |
 | --- | --- |
-| Claude Code — app, CLI, and VS Code extension | `~/.claude.json` |
+| Claude Code — app, CLI, and VS Code extension | `~/.claude.json` (inside `$CLAUDE_CONFIG_DIR` when set) |
 | Codex — CLI, IDE extension, app | `~/.codex/config.toml` |
 | Codex, per-account (`codex-multi`) | `~/.codex-homes/<account>/config.toml` |
 | Antigravity CLI | `~/.gemini/config/mcp_config.json` (or `.agents/mcp_config.json` per project) |

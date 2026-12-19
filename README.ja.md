@@ -592,7 +592,8 @@ daemon がいなければその場で同期します。
 
 `bindery install` は [docs/agent-mcp-registry.md](docs/agent-mcp-registry.md) の MCP クライアントに対応しています
 （Claude Code と Desktop、Codex、Antigravity、Gemini CLI、Cursor、VS Code、Copilot CLI、Devin、Kiro、Junie、
-Qwen Code、Amp、Warp、Zed など）。`bindery install <id> --write` はそのクライアントの書式で設定ファイルに書きます。
+Qwen Code、Amp、Warp、Zed、OpenCode、Kilo Code、Cline、Trae、Mistral Vibe、Jan、5ire など）。
+`bindery install <id> --write` はそのクライアントの書式で設定ファイルに書き、他のサーバーや設定は残します。
 安全に書けないもの（YAML の設定、アプリ内でしか設定できないもの、登録方法を確認できなかったもの）は、
 貼り付ける JSON を表示します。登録には必ず `BINDERY_CLIENT=<id>` が入り、サーバーは呼び出し元を識別できます。
 
