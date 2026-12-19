@@ -1,8 +1,10 @@
+import { fileURLToPath } from "node:url";
 import { beforeEach, describe, expect, it } from "vitest";
 import { IPC_CHANNELS, configureRendererTrust, isTrustedRendererUrl, validateIpcRequest } from "./security";
 
-const indexPath = "/Applications/Bindery.app/Contents/Resources/app/dist/index.html";
-const trusted = `file://${indexPath}`;
+const rendererUrl = new URL("../dist/index.html", import.meta.url);
+const indexPath = fileURLToPath(rendererUrl);
+const trusted = rendererUrl.href;
 
 beforeEach(() => configureRendererTrust({ packaged: true, indexPath }));
 
@@ -12,7 +14,7 @@ describe("Electron IPC boundary", () => {
     expect(isTrustedRendererUrl("http://localhost:5173/")).toBe(false);
     expect(isTrustedRendererUrl("https://example.com/steal")).toBe(false);
     expect(isTrustedRendererUrl("file:///tmp/attacker.html")).toBe(false);
-    expect(isTrustedRendererUrl("file:///tmp/evil/dist/index.html")).toBe(false);
+    expect(isTrustedRendererUrl(new URL("../evil/dist/index.html", rendererUrl).href)).toBe(false);
   });
 
   it("trusts the Vite dev server only in development builds", () => {
@@ -84,6 +86,8 @@ describe("dashboard IPC arguments", () => {
   });
 
   it("does not trust a file URL with a remote authority", () => {
-    expect(isTrustedRendererUrl(`file://example.com${indexPath}`)).toBe(false);
+    const remote = new URL(trusted);
+    remote.hostname = "example.com";
+    expect(isTrustedRendererUrl(remote.href)).toBe(false);
   });
 });
