@@ -404,9 +404,12 @@ def test_conflict_transaction_contains_only_encrypted_refs_and_resumes_in_safe_o
     (a / "same.md").write_text("base", encoding="utf-8")
     remote = _bare(tmp_path)
     ca, cb = _pair(a, b, remote, tmp_path)
-    (a / "same.md").write_text("aaa", encoding="utf-8")
+    # Note bodies must be distinguishable from hexadecimal object IDs and hashes.
+    remote_body = "remote note body"
+    local_body = "local note body"
+    (a / "same.md").write_text(remote_body, encoding="utf-8")
     assert sync.run_sync(ca).exit_code == 0
-    (b / "same.md").write_text("zzz", encoding="utf-8")
+    (b / "same.md").write_text(local_body, encoding="utf-8")
 
     original_write = sync.atomic_write
     failed = False
@@ -423,15 +426,15 @@ def test_conflict_transaction_contains_only_encrypted_refs_and_resumes_in_safe_o
     transaction = sync.paths_for(cb).transaction
     assert transaction.exists()
     raw = transaction.read_text(encoding="utf-8")
-    assert "aaa" not in raw and "zzz" not in raw
+    assert remote_body not in raw and local_body not in raw
     assert "object_id" in raw
     conflict = next(b.glob("same.conflict-*.md"))
-    assert conflict.read_text(encoding="utf-8") in {"aaa", "zzz"}
-    assert (b / "same.md").read_text(encoding="utf-8") == "zzz"
+    assert conflict.read_text(encoding="utf-8") in {remote_body, local_body}
+    assert (b / "same.md").read_text(encoding="utf-8") == local_body
 
     monkeypatch.setattr(sync, "atomic_write", original_write)
     assert sync.run_sync(cb).exit_code == 0
-    assert {b.joinpath("same.md").read_text(), conflict.read_text()} == {"aaa", "zzz"}
+    assert {b.joinpath("same.md").read_text(), conflict.read_text()} == {remote_body, local_body}
     assert not transaction.exists()
 
 
@@ -796,6 +799,7 @@ def test_keychain_and_pair_keep_key_out_of_argv(tmp_path, monkeypatch):
 
 
 def test_auto_keychain_interaction_falls_back_to_private_file(tmp_path, monkeypatch):
+    monkeypatch.delenv("BINDERY_KEY_STORE")
     monkeypatch.setattr(sync.sys, "platform", "darwin")
     vault = tmp_path / "vault"
     vault.mkdir()
