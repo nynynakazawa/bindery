@@ -471,7 +471,11 @@ directory. `--key-store keychain` or `--key-store file` selects one explicitly.
 The selected store is recorded as `key_store` in sync state and status; the key
 itself is never written to state JSON. `sync pair --remote-key-store` selects
 the store requested on the peer, including when the peer runs `accept-key` from
-a scheduler or an SSH session.
+a scheduler or an SSH session. Only macOS uses a key store. On Linux and
+Windows, `auto` keeps the key in a file in the state directory; on Windows
+`0600` has no effect, so the file is as private as the user profile's access
+control makes it. `sync status --json` reports what protects the key as
+`key_protection`.
 
 File storage is on the same device as the plaintext Vault. The protected target
 does not change: the remote and its backups remain the data that the encryption
@@ -502,6 +506,18 @@ boundary, sync stops and names the path. Remove it deliberately after checking
 that the deletion should propagate to every machine; Bindery never silently
 untracks it.
 
+To behave the same on macOS, Linux and Windows, what goes to the remote has one
+form. Markdown line endings are compared and sent as LF, so a Windows editor
+saving a note with CRLF is neither a change nor a conflict, and the note on
+disk is not rewritten; files written by sync use LF. A file name that is not
+NFC (for example, copied from an old HFS+ volume) is renamed to NFC when no
+file already has that name and listed in `normalized_paths`; when one does,
+sync stops and names both. Two paths that differ only in case also stop the
+sync. Names Windows cannot hold, such as `a:b.md` or `con.md`, are listed in
+`unportable_paths`; a Windows machine neither writes nor deletes them and
+keeps them in the shared manifest. A POSIX file name containing `\` is not
+synced and is listed in `skipped_paths`.
+
 This protects note contents and path names in the remote and in transit from a
 remote observer or a tampered remote. It does not protect a machine that has
 both the plaintext Vault and the key. Git still reveals commit count and order,
@@ -521,8 +537,10 @@ rescans up to three times in one run. Encryption counts are tracked per key ID
 and increment only for actual encryption calls.
 
 The scheduler is opt-in and defaults to a dry run. `sync install --write`
-creates a user LaunchAgent on macOS or a systemd user service and timer on
-Linux. Use `sync install --write --hold-secrets` or set
+creates a user LaunchAgent on macOS, a systemd user service and timer on
+Linux, or a Task Scheduler task `Bindery\Sync-<key>` on Windows (runs while
+the user is logged on, through `pythonw.exe` so no console window opens).
+Windows refuses paths containing `%`, which Task Scheduler would expand. Use `sync install --write --hold-secrets` or set
 `BINDERY_SYNC_HOLD_SECRETS=1` at installation to enable holding in scheduled runs.
 Before creating a new key, `sync rekey --write` fetches and completes a
 normal sync, including merge, apply, and push. It checks that local and remote

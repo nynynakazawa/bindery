@@ -223,7 +223,7 @@ Vault は3OSのファイルシステム（APFS・ext4・NTFS）を行き来し�
   黙って捨てると、Windows 端末が「そのファイルは削除された」と送り返して他端末から消えます。
   境界外パスと同じく「この端末では触らないが、共有の manifest からは消さない」が最も壊さない扱いです。
 - POSIX でファイル名にバックスラッシュを含むものは、Bindery の内部でパス区切りに変換されてしまい
-  正しく読めないため、同期対象から外して `unportable_paths` に報告します（従来は誤ったパスで
+  正しく読めないため、同期対象から外して `skipped_paths` に報告します（従来は誤ったパスで
   読み込みに失敗していました）。
 
 ## 4. daemon
@@ -591,8 +591,12 @@ bindery sync --now [--wait] [--timeout N] [--json]     # 即時同期（daemon �
 | キー | 型 | 意味 |
 | --- | --- | --- |
 | `unportable_paths` | `string[]` | Windows で表現できないパス（§3.5）。Windows では書かずに保持したもの |
-| `unportable_count` | `int` | 上の件数（`--json` 以外でも返す） |
+| `unportable_count` | `int` | 上の件数 |
 | `normalized_paths` | `string[]` | 直近の同期で NFC に改名したパス（§3.3） |
+| `skipped_paths` | `string[]` | 名前のせいで同期できないファイル（POSIX でバックスラッシュを含む名前、§3.5） |
+| `skipped_count` | `int` | 上の件数 |
+| `key_protection` | `string` | 鍵を実際に守っているもの（§2.4） |
+| `scheduler` | `string` | 既存の `installed` / `absent` に、3OS 以外の `unsupported` を追加（§2.1） |
 | `daemon` | `object` | §4.6（フェーズ B） |
 | `lease_deferred_paths` | `string[]` | §6.5（フェーズ C） |
 | `pending_merges` / `merge_failures` / `merge_auth_required` | | §7（フェーズ C） |

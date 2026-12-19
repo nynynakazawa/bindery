@@ -34,7 +34,7 @@ from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
-from . import platforms
+from . import platforms, portable
 from .indexer import is_indexable, refresh_embeddings, index_path, reindex
 from .redact import contains_secret
 from .safeio import LockTimeout, atomic_write, file_lock
@@ -729,12 +729,68 @@ def _safe_rel(rel: str) -> str:
     return rel
 
 
+def _unwritable_here(rel: str) -> bool:
+    """True for a shared path this machine cannot represent on disk."""
+    return platforms.is_windows() and portable.windows_name_problem(rel) is not None
+
+
+def _unportable_paths(*path_sets) -> list[str]:
+    """Paths some peer could not write, for status: rename before adding Windows."""
+    return sorted({
+        rel for paths in path_sets for rel in paths
+        if rel != ".bindery-sync/machines.json" and portable.windows_name_problem(rel) is not None
+    })
+
+
 def _hold_secrets(requested: bool = False) -> bool:
     return requested or os.environ.get("BINDERY_SYNC_HOLD_SECRETS") == "1"
 
 
-def _scan_vault(config) -> tuple[dict[str, dict], list[str], list[str]]:
-    """Return manifest, detected secret paths, and unreadable Markdown paths."""
+def _vault_bytes(path: Path) -> bytes:
+    """Read a vault file in its canonical form (LF line endings in Markdown).
+
+    Every hash sync compares against a vault file must come through here.
+    Mixing raw and canonical hashes would make a CRLF note look changed on
+    every run and turn each apply into a PlanChanged retry loop.
+    """
+    return portable.canonical_bytes(path.name, path.read_bytes())
+
+
+def _vault_rel(vault: Path, real: Path) -> str | None:
+    """The canonical vault path for ``real``, or None if it cannot be synced.
+
+    A name that is not NFC is accepted under its NFC spelling only when that
+    spelling reaches the same file (APFS and HFS+ ignore the difference).
+    Otherwise ``_normalize_unicode_names`` must rename it first; seeing one
+    here means it could not, and guessing would lose one of two files.
+    """
+    relative = real.relative_to(vault)
+    if not platforms.is_windows() and any(portable.has_backslash(part) for part in relative.parts):
+        # Bindery treats "\\" as a separator, so this file would be read
+        # from a path that does not exist. It has never been syncable.
+        return None
+    raw = relative.as_posix()
+    canonical = portable.nfc(raw)
+    if canonical != raw:
+        twin = vault / canonical
+        try:
+            same = twin.exists() and os.path.samefile(twin, real)
+        except OSError:
+            same = False
+        if not same:
+            if twin.exists():
+                raise SyncBlocked(f"two files differ only in Unicode normalization: {raw!r}, {canonical!r}")
+            raise SyncBlocked(f"vault path is not NFC-normalized: {raw!r}")
+    return _safe_rel(canonical)
+
+
+def _scan_vault(config, *, skipped: list[str] | None = None) -> tuple[dict[str, dict], list[str], list[str]]:
+    """Return manifest, detected secret paths, and unreadable Markdown paths.
+
+    Files that can never be synced (a backslash in a POSIX name) are left
+    out of the manifest and, when ``skipped`` is given, appended to it so
+    the caller can report them instead of dropping them silently.
+    """
     manifest: dict[str, dict] = {}
     secret_paths: list[str] = []
     unreadable: list[str] = []
@@ -749,11 +805,17 @@ def _scan_vault(config) -> tuple[dict[str, dict], list[str], list[str]]:
             real.relative_to(vault)
         except ValueError:
             continue
-        rel = _safe_rel(str(real.relative_to(vault)))
+        if _boundary_excluded(real.relative_to(vault).as_posix(), config):
+            continue
+        rel = _vault_rel(vault, real)
+        if rel is None:
+            if skipped is not None:
+                skipped.append(real.relative_to(vault).as_posix())
+            continue
         if _boundary_excluded(rel, config):
             continue
         try:
-            data = real.read_bytes()
+            data = _vault_bytes(real)
         except OSError:
             continue
         if rel.lower().endswith(".md"):
@@ -766,6 +828,43 @@ def _scan_vault(config) -> tuple[dict[str, dict], list[str], list[str]]:
                 secret_paths.append(rel)
         manifest[rel] = {"sha256": _sha256(data), "size": len(data), "machine": machine_label(config)}
     return manifest, secret_paths, unreadable
+
+
+def _normalize_unicode_names(config) -> list[str]:
+    """Rename syncable files whose names are not NFC; return the new paths.
+
+    A file copied from an old HFS+ volume, or created by a tool that writes
+    decomposed names, has an NFD name on ext4 and NTFS. Peers publish NFC,
+    so leaving it would make the same note two different paths. Renaming is
+    safe only when no file already has the NFC name; when one does, the scan
+    blocks and names both instead of choosing. Directories are not renamed,
+    because that would move files outside the sync boundary too.
+    Caller holds the vault lock.
+    """
+    renamed: list[str] = []
+    vault = config.vault.resolve()
+    if not vault.exists():
+        return renamed
+    for path in sorted(vault.rglob("*")):
+        if path.is_dir() or path.is_symlink():
+            continue
+        name = path.name
+        canonical_name = portable.nfc(name)
+        if canonical_name == name:
+            continue
+        target = path.with_name(canonical_name)
+        try:
+            rel = portable.nfc(path.relative_to(vault).as_posix())
+        except ValueError:
+            continue
+        if _boundary_excluded(rel, config) or target.exists() or target.is_symlink():
+            # An existing target is either the same file (a normalization-
+            # insensitive filesystem, nothing to do) or a genuine collision,
+            # which the scan reports.
+            continue
+        os.rename(path, target)
+        renamed.append(rel)
+    return renamed
 
 
 def _machines_path(config) -> Path:
@@ -970,7 +1069,7 @@ def _reserve_plan_version(config, plan: SyncPlan, path: str, data: bytes, templa
     if target.exists() and not target.is_file():
         raise SyncBlocked(f"conflict copy is not a regular file: {path}")
     if current_sha and current_sha != data_sha:
-        current_data = target.read_bytes()
+        current_data = _vault_bytes(target)
         current_entry = _conflict_entry(current_data)
         nested = _conflict_path(path, current_sha)
         _reserve_plan_version(config, plan, nested, current_data, current_entry, source="local", seen=seen)
@@ -1019,7 +1118,7 @@ def _plan_claimed_conflict_copy(config, plan: SyncPlan, path: str, claim_data: b
 def _plan(config, paths: SyncPaths, master: bytes, sync_id: str, base_doc: dict, local_files: dict,
           remote_doc: dict | None, remote_commit: str | None, held: set[str]) -> SyncPlan:
     base_files = _manifest_files(base_doc)
-    remote_files = _manifest_files(remote_doc or {})
+    remote_files = dict(_manifest_files(remote_doc or {}))
     plan = SyncPlan()
     all_paths = sorted(set(base_files) | set(local_files) | set(remote_files))
     local_content: dict[str, bytes | None] = {}
@@ -1027,7 +1126,7 @@ def _plan(config, paths: SyncPaths, master: bytes, sync_id: str, base_doc: dict,
     conflict_claims: dict[str, tuple[bytes, dict, str]] = {}
     for rel in all_paths:
         if rel in local_files:
-            local_content[rel] = (config.vault / rel).read_bytes()
+            local_content[rel] = _vault_bytes(config.vault / rel)
         if rel in remote_files:
             remote_content[rel] = _content_for_entry(paths, master, sync_id, remote_files[rel], commit=remote_commit)
             if rel.lower().endswith(".md") and remote_content[rel] is not None:
@@ -1036,6 +1135,14 @@ def _plan(config, paths: SyncPaths, master: bytes, sync_id: str, base_doc: dict,
                         plan.remote_secret_paths.append(rel)
                 except UnicodeDecodeError:
                     pass
+            canonical = portable.canonical_bytes(rel, remote_content[rel]) if remote_content[rel] is not None else None
+            if canonical is not None and canonical != remote_content[rel]:
+                # A peer from before line-ending normalization published CRLF.
+                # Compare and apply its canonical form, so the note neither
+                # conflicts with an identical LF copy nor is written as CRLF;
+                # the next commit republishes it as LF.
+                remote_content[rel] = canonical
+                remote_files[rel] = {**remote_files[rel], "sha256": _sha256(canonical), "size": len(canonical)}
 
     # Collect claims before walking ``all_paths``.  Generated conflict names
     # sort before their primary path (``note.conflict-...`` comes before
@@ -1064,10 +1171,12 @@ def _plan(config, paths: SyncPaths, master: bytes, sync_id: str, base_doc: dict,
         conflict_claims[conflict] = (loser_data, dict(loser), "remote" if loser is remote else "local")
 
     for rel in all_paths:
-        if rel != ".bindery-sync/machines.json" and _boundary_excluded(rel, config):
+        if rel != ".bindery-sync/machines.json" and (_boundary_excluded(rel, config) or _unwritable_here(rel)):
             # A path excluded on this machine is neither deleted locally nor
             # silently removed from the shared manifest. The boundary is a
-            # read/write filter, not a deletion command.
+            # read/write filter, not a deletion command. A name Windows
+            # cannot hold is treated the same way on Windows: dropping it
+            # would publish a deletion to every other machine.
             preserved = remote_files.get(rel) or base_files.get(rel)
             if preserved:
                 plan.publish[rel] = dict(preserved)
@@ -1127,7 +1236,7 @@ def _plan(config, paths: SyncPaths, master: bytes, sync_id: str, base_doc: dict,
             chosen, content = local, local_content[rel]
             plan.publish[rel] = dict(chosen)
             plan.base_after[rel] = dict(chosen)
-            if (config.vault / rel).exists() and _sha256((config.vault / rel).read_bytes()) != chosen["sha256"]:
+            if (config.vault / rel).exists() and _current_sha(config.vault / rel) != chosen["sha256"]:
                 plan.items.append(PlanItem(rel, content, chosen.get("sha256")))
             continue
         if local_changed and remote_changed and local and remote:
@@ -1199,7 +1308,7 @@ def _plan(config, paths: SyncPaths, master: bytes, sync_id: str, base_doc: dict,
             plan.publish[rel] = dict(local)
             plan.base_after[rel] = dict(local)
         elif base is not None:
-            plan.items.append(PlanItem(rel, None, (config.vault / rel).exists() and _sha256((config.vault / rel).read_bytes()) or None, delete=True, source="remote"))
+            plan.items.append(PlanItem(rel, None, _current_sha(config.vault / rel), delete=True, source="remote"))
             plan.base_after.pop(rel, None)
 
     _validate_plan_paths(config, plan, all_paths)
@@ -1210,7 +1319,7 @@ def _current_sha(path: Path) -> str | None:
     if not path.exists():
         return None
     try:
-        return _sha256(path.read_bytes())
+        return _sha256(_vault_bytes(path))
     except OSError:
         return None
 
@@ -1220,15 +1329,19 @@ def _validate_plan_paths(config, plan: SyncPlan, all_paths: set[str]) -> None:
     vault = config.vault.resolve()
     destinations = set(plan.publish) | {item.path for item in plan.items}
     normalized: dict[str, str] = {}
-    for rel in set(all_paths) | destinations:
+    for rel in sorted(set(all_paths) | destinations):
         safe = _safe_rel(rel)
-        key = safe.casefold()
+        key = portable.case_key(safe)
         other = normalized.get(key)
         if other is not None:
+            # macOS and Windows would write both names to one file. Which one
+            # survives is a human decision, so stop before writing either.
             raise SyncBlocked(f"case-insensitive path collision: {other}, {safe}")
         normalized[key] = safe
 
-    safe_destinations = sorted({_safe_rel(rel) for rel in destinations})
+    # On Windows a name such as "a:b.md" is not even a path inside the vault
+    # ("a:" is a drive), so it must never be joined to the vault path.
+    safe_destinations = sorted({_safe_rel(rel) for rel in destinations if not _unwritable_here(rel)})
     destination_set = set(safe_destinations)
     for safe in safe_destinations:
         target = config.vault / safe
@@ -1442,8 +1555,8 @@ def _write_encrypted_tree(paths: SyncPaths, config, master: bytes, sync_id: str,
         entry["object"] = obj
         data: bytes | None = None
         target = config.vault / rel
-        if target.exists() and not target.is_symlink():
-            candidate = target.read_bytes()
+        if not _unwritable_here(rel) and target.exists() and not target.is_symlink():
+            candidate = _vault_bytes(target)
             if _sha256(candidate) == entry["sha256"]:
                 data = candidate
         object_path = objects / f"{obj}.enc"
@@ -1707,6 +1820,13 @@ def _status_from_state(config, state: dict | None = None, *, include_paths: bool
         "scheduler": scheduler[0],
         "interval_seconds": scheduler[1],
         "peers": sorted(set(str(p) for p in state.get("peers", []) if p)),
+        # Like remote_secret_paths, these are always listed: they come from
+        # the state file, not from walking the vault, and stay short.
+        "unportable_paths": _safe_state_paths(state.get("unportable_paths")),
+        "unportable_count": len(_safe_state_paths(state.get("unportable_paths"))),
+        "normalized_paths": _safe_state_paths(state.get("normalized_paths")),
+        "skipped_paths": _skipped_state_paths(state.get("skipped_paths")),
+        "skipped_count": len(_skipped_state_paths(state.get("skipped_paths"))),
         "error": state.get("last_error") or state.get("blocked_reason"),
     }
     if include_paths:
@@ -1731,6 +1851,14 @@ def _safe_state_paths(value: object) -> list[str]:
             except SyncBlocked:
                 continue
     return sorted(paths)
+
+
+def _skipped_state_paths(value: object) -> list[str]:
+    # These names are by definition not valid vault paths, so _safe_rel
+    # cannot vet them; only keep printable strings for display.
+    if not isinstance(value, list):
+        return []
+    return sorted({p for p in value if isinstance(p, str) and p and p.isprintable()})
 
 
 def _existing_secret_paths(vault: Path, value: object) -> list[str]:
@@ -1861,6 +1989,8 @@ def run_sync(config, *, allow_public_host: bool = False, key_store: str | None =
         with vault_lock(config):
             _register_machine(config, label, write=True)
         with sync_lock(config):
+            with vault_lock(config):
+                normalized_names = _normalize_unicode_names(config)
             # Another run can finish while this process waits for the lock.
             state = _load_state(paths)
             state["last_attempt"] = attempted_at
@@ -2007,7 +2137,8 @@ def run_sync(config, *, allow_public_host: bool = False, key_store: str | None =
                 else:
                     written = []
                 # The applied vault is now the source of the next manifest.
-                final_files, final_secrets, final_unreadable = _scan_vault(config)
+                skipped_paths: list[str] = []
+                final_files, final_secrets, final_unreadable = _scan_vault(config, skipped=skipped_paths)
                 if plan.items:
                     _remember_remote_writes(paths, state, transaction, final_files, written=written)
                 if final_unreadable:
@@ -2027,6 +2158,10 @@ def run_sync(config, *, allow_public_host: bool = False, key_store: str | None =
                     old = remote_files.get(rel) if rel in plan.remote_secret_paths else base_files.get(rel)
                     if old:
                         publish_files[rel] = dict(old)
+                for rel, entry in remote_files.items():
+                    if _unwritable_here(rel) and rel not in publish_files:
+                        # Not on this disk, but still shared: republish as-is.
+                        publish_files[rel] = dict(entry)
                 local_head = _git_head(paths)
                 previous_hash = str(remote_hash or state.get("accepted_manifest") or "") or None
                 transport_same = {
@@ -2099,6 +2234,9 @@ def run_sync(config, *, allow_public_host: bool = False, key_store: str | None =
                     "base_commit": commit,
                     "held_secrets": sorted(local_held),
                     "secret_paths": sorted(final_secrets),
+                    "unportable_paths": _unportable_paths(committed_files),
+                    "normalized_paths": sorted(normalized_names),
+                    "skipped_paths": sorted(skipped_paths),
                 })
                 _save_state(paths, state)
 
