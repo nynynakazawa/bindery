@@ -18,6 +18,7 @@ const binary = "/tmp/test-bindery";
 
 vi.mock("electron", () => ({
   app: {
+    getLoginItemSettings: () => ({ wasOpenedAtLogin: false }),
     isPackaged: true, requestSingleInstanceLock: () => true, isReady: () => true,
     whenReady: async () => {}, on: vi.fn(), focus: vi.fn(), getAppPath: () => appPath,
     getPath: (name: string) => {
@@ -45,6 +46,13 @@ vi.mock("electron", () => ({
   },
 }));
 
+vi.mock("./daemon", () => ({
+  DaemonSupervisor: class {
+    state = { status: "starting" };
+    start = vi.fn();
+  },
+}));
+
 vi.mock("./commands", () => ({
   readSavedBinderyPath: async () => binary,
   executableExists: async () => true,
@@ -65,14 +73,14 @@ it("uses fresh status with held and conflict paths immediately after manual sync
   const stale = { configured: true, last_attempt: "2026-11-22T01:00:00Z", error: null };
   const fresh = { ...stale, held_paths: ["drafts/local.env"], conflict_paths: ["note.conflict-000000000000.md"] };
   runJsonCommand.mockImplementation(async (_binary: string, args: string[]) => {
-    if (args[0] === "sync" && args[1] === "--json") return { value: { exit_code: 0, status: stale } };
+    if (args[0] === "sync" && args[1] === "--now") return { value: { exit_code: 0, status: stale } };
     if (args[0] === "sync" && args[1] === "status") return { value: fresh };
     return { value: { connections: [] } };
   });
 
   expect(await invoke(IPC_CHANNELS.syncNow)).toMatchObject({ sync: fresh, syncing: false });
   expect(runJsonCommand.mock.calls.slice(0, 2).map(([, args]) => args)).toEqual([
-    ["sync", "--json"], ["sync", "status", "--json"],
+    ["sync", "--now", "--wait", "--json"], ["sync", "status", "--json"],
   ]);
 });
 

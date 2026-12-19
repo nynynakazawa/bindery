@@ -93,6 +93,7 @@ export function SyncView({ snapshot, syncing, error, retry, refresh, goSettings,
   return <div className="section-stack">
     <Panel className="sync-summary">
       <div className="sync-summary-line"><SyncIndicator sync={sync} running={syncing} /><span>{t("sync.lastSuccess")} <b className="mono">{dateTime(sync.last_success)}</b></span></div>
+      {snapshot.daemon && <span role="status">{t(`daemon.${snapshot.daemon.status}`)}{snapshot.daemon.pid != null && <span className="meta mono"> · PID {snapshot.daemon.pid}</span>}</span>}
       {sync.blocked_reason && <div className="blocked-reason"><strong>{t("sync.blockedReason")}</strong><span>{sync.blocked_reason}</span></div>}
       {syncing && <LinearProgress sx={{ height: 2 }} />}
     </Panel>

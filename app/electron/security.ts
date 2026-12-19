@@ -1,4 +1,5 @@
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 
 import { IPC_CHANNELS } from "./channels";
 import { assertRelativePath } from "./vaultPath";
@@ -27,7 +28,7 @@ export function isTrustedRendererUrl(rawUrl: string, current: RendererTrust | nu
     if (url.protocol === "file:" && current.packaged && !url.hostname) {
       // Compare the whole path, not a suffix: any other file named
       // dist/index.html on disk must not be able to drive the app.
-      return path.resolve(decodeURIComponent(url.pathname)) === path.resolve(current.indexPath);
+      return path.relative(fileURLToPath(url), current.indexPath) === "";
     }
     // The Vite dev server exists only in unpackaged development builds.
     if (current.packaged) return false;

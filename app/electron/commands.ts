@@ -1,4 +1,4 @@
-import { access, constants, readFile, readdir, writeFile } from "node:fs/promises";
+import { access, constants, readFile, readdir, stat, writeFile } from "node:fs/promises";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import os from "node:os";
@@ -28,7 +28,7 @@ export async function executableExists(candidate: string): Promise<boolean> {
   if (!isAbsoluteExecutable(candidate)) return false;
   try {
     await access(candidate, constants.X_OK);
-    return true;
+    return (await stat(candidate)).isFile();
   } catch {
     return false;
   }
@@ -75,25 +75,21 @@ export async function runJsonCommand<T>(executable: string, args: string[], opti
   }
 }
 
-export function binderyCandidates(home = os.homedir()): string[] {
-  return [
-    path.join(home, ".local", "bin", "bindery"),
-    path.join(home, ".cargo", "bin", "bindery"),
-    "/opt/homebrew/bin/bindery",
-    "/usr/local/bin/bindery",
-    "/usr/bin/bindery",
+export function commandCandidates(name: string, home = os.homedir()): string[] {
+  const executable = process.platform === "win32" ? `${name}.exe` : name;
+  const common = [path.join(home, ".local", "bin"), path.join(home, ".cargo", "bin")];
+  const directories = [
+    name === "bindery" ? process.env.UV_TOOL_BIN_DIR : process.env.UV_INSTALL_DIR,
+    ...(process.env.PATH ?? "").split(path.delimiter).map((dir) => dir.replace(/^"(.*)"$/u, "$1")),
+    ...common,
+    ...(process.platform === "darwin" ? ["/opt/homebrew/bin"] : []),
+    ...(process.platform !== "win32" ? ["/usr/local/bin", "/usr/bin"] : []),
   ];
+  return [...new Set(directories.filter((dir): dir is string => Boolean(dir && path.isAbsolute(dir))).map((dir) => path.join(dir, executable)))];
 }
 
-export function uvCandidates(home = os.homedir()): string[] {
-  return [
-    path.join(home, ".local", "bin", "uv"),
-    path.join(home, ".cargo", "bin", "uv"),
-    "/opt/homebrew/bin/uv",
-    "/usr/local/bin/uv",
-    "/usr/bin/uv",
-  ];
-}
+export const binderyCandidates = () => commandCandidates("bindery");
+export const uvCandidates = () => commandCandidates("uv");
 
 export async function readSavedBinderyPath(filePath: string): Promise<string | null> {
   try {

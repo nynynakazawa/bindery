@@ -112,7 +112,7 @@
   "common.actionFailed": "操作を完了できませんでした",
   "actions.openBindery": "Bindery を開く",
   "actions.quit": "終了",
-  "actions.reveal": "Finder で表示",
+  "actions.reveal": "フォルダーに表示",
   "actions.obsidian": "Obsidian で開く",
   "actions.register": "登録し直す",
   "actions.registering": "登録中",
@@ -205,5 +205,11 @@
   "settings.login": "ログイン時に起動",
   "settings.loginFailed": "ログイン時の起動設定を保存できませんでした",
   "settings.loginReadFailed": "ログイン時の起動設定を読み込めませんでした",
-  "settings.log": "アプリログ"
+  "settings.log": "アプリログ",
+  "sync.scheduler.unsupported": "このシステムでは利用できません",
+  "daemon.starting": "デーモンを起動中",
+  "daemon.running": "デーモン稼働中",
+  "daemon.external": "外部のデーモンに接続",
+  "daemon.retrying": "デーモンが停止しました。再起動を試みます",
+  "daemon.unavailable": "Bindery CLI を利用できません"
 }

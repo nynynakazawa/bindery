@@ -3,6 +3,7 @@ import { appendFile, mkdir, readFile, stat } from "node:fs/promises";
 import path from "node:path";
 import {
   binderyCandidates,
+  commandCandidates,
   executableExists,
   findExecutable,
   findWheel,
@@ -14,6 +15,8 @@ import {
 } from "./commands";
 import { IPC_CHANNELS, assertAbsolutePath, configureRendererTrust, parseExternalUrl, validateIpcRequest } from "./security";
 import type { IpcChannel } from "./channels";
+import { getLoginItem, launchedAtLogin, setLoginItem } from "./autostart";
+import { DaemonSupervisor } from "./daemon";
 import { resolveVaultFile } from "./vaultPath";
 import type {
   BinderySnapshot, ClientsInfo, CliResponse, CommandResult, NoteDocument, NoteResponse,
@@ -25,6 +28,9 @@ const emptyClients = (error: string): ClientsInfo => ({ clients: [], connections
 const emptySync = (error: string): SyncInfo => ({ configured: false, remote: null, machine: null, sync_id: null, last_success: null, last_attempt: null, git: "never", index: "never", last_error: null, blocked_reason: null, conflicts: 0, held_secrets: 0, scheduler: "absent", interval_seconds: null, peers: [], error });
 
 let tray: Tray | null = null;
+let quitting = false;
+let quitReady = false;
+let trayCopy: Record<string, string> = {};
 let dashboard: BrowserWindow | null = null;
 let binderyPath: string | null = null;
 let selectedVault: string | null = null;
@@ -32,6 +38,8 @@ let lastSnapshot: BinderySnapshot | null = null;
 let pendingBinderyPath: Promise<string | null> | null = null;
 let pendingSync: Promise<BinderySnapshot> | null = null;
 let failedSync: { attempted: string | null; succeeded: string | null; syncId: string | null } | null = null;
+
+const daemon = new DaemonSupervisor(ensureBinderyPath, async () => (await getSync()).daemon, updateTray);
 
 function userDataPath(name: string): string {
   return path.join(app.getPath("userData"), name);
@@ -44,7 +52,7 @@ function assetPath(name: string): string {
 function safeNativeImage(name: string): Electron.NativeImage {
   try {
     const image = nativeImage.createFromPath(assetPath(name));
-    image.setTemplateImage(true);
+    if (process.platform === "darwin") image.setTemplateImage(true);
     return image;
   } catch {
     return nativeImage.createEmpty();
@@ -115,7 +123,8 @@ async function getSnapshot(syncResult?: SyncInfo): Promise<BinderySnapshot> {
     status,
     clients,
     sync: failedSync ? { ...sync, error: "Sync could not be completed" } : sync,
-    syncing: !syncResult && Boolean(pendingSync),
+    syncing: daemon.syncing || (!syncResult && Boolean(pendingSync)),
+    daemon: daemon.state,
     refreshed_at: new Date().toISOString(),
   };
   lastSnapshot = snapshot;
@@ -127,10 +136,10 @@ function syncNow(): Promise<BinderySnapshot> {
   if (pendingSync) return pendingSync;
   failedSync = null;
   pendingSync = (async () => {
-    const result = await binderyJson<{ exit_code: number; status?: SyncInfo }>(["sync", "--json"], { exit_code: 1 }, { timeout: 120_000 });
+    const result = await binderyJson<{ exit_code?: number; status?: SyncInfo; ok?: boolean }>(["sync", "--now", "--wait", "--json"], { exit_code: 1 }, { timeout: 120_000 });
     const sync = await getSync(result.status);
     // "skipped" means another scheduled run held the lock; that run reports its own result.
-    if (!result.status || (result.exit_code !== 0 && !result.status.skipped && !sync.error && !sync.last_error && !sync.blocked_reason)) {
+    if (result.ok !== true && (!result.status || (result.exit_code !== 0 && !result.status.skipped && !sync.error && !sync.last_error && !sync.blocked_reason))) {
       failedSync = { attempted: sync.last_attempt, succeeded: sync.last_success, syncId: sync.sync_id };
     }
     void appendSafeLog(`bindery sync exited=${result.exit_code}`);
@@ -145,8 +154,11 @@ function syncNow(): Promise<BinderySnapshot> {
 
 function updateTray(): void {
   if (!tray) return;
-  const active = Boolean(pendingSync || lastSnapshot?.clients.connections.length);
-  tray.setImage(safeNativeImage(active ? "trayActiveTemplate.png" : "trayTemplate.png"));
+  if (process.platform === "darwin") {
+    const active = Boolean(pendingSync || daemon.syncing || lastSnapshot?.clients.connections.length);
+    tray.setImage(trayImage(active));
+  }
+  tray.setToolTip(`Bindery · ${trayCopy[`daemon.${daemon.state.status}`] ?? daemon.state.status}`);
 }
 
 function createDashboard(): BrowserWindow {
@@ -156,8 +168,7 @@ function createDashboard(): BrowserWindow {
     minWidth: 880,
     minHeight: 560,
     title: "Bindery",
-    titleBarStyle: "hiddenInset",
-    trafficLightPosition: { x: 16, y: 16 },
+    ...(process.platform === "darwin" ? { titleBarStyle: "hiddenInset", trafficLightPosition: { x: 16, y: 16 } } : {}),
     show: false,
     backgroundColor: "#000000",
     webPreferences: {
@@ -170,6 +181,12 @@ function createDashboard(): BrowserWindow {
   window.webContents.on("will-navigate", (event) => event.preventDefault());
   window.webContents.on("will-redirect", (event) => event.preventDefault());
   window.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
+  window.on("close", (event) => {
+    if (!quitting && tray) {
+      event.preventDefault();
+      window.hide();
+    }
+  });
   window.on("closed", () => { dashboard = null; });
   const loaded = app.isPackaged
     ? window.loadFile(path.join(app.getAppPath(), "dist", "index.html"))
@@ -179,7 +196,7 @@ function createDashboard(): BrowserWindow {
 }
 
 function showDashboard(): void {
-  if (!app.isReady()) return;
+  if (!app.isReady() || quitting) return;
   dashboard ??= createDashboard();
   if (dashboard.isMinimized()) dashboard.restore();
   if (process.platform === "darwin") app.focus({ steal: true });
@@ -270,15 +287,8 @@ function registerIpc(): void {
     shell.showItemInFolder(await resolveNoteActionPath(relative));
   });
   guarded(IPC_CHANNELS.openExternal, (url: string) => shell.openExternal(parseExternalUrl(url).href));
-  guarded(IPC_CHANNELS.getLoginItem, () => app.getLoginItemSettings().openAtLogin);
-  guarded(IPC_CHANNELS.setLoginItem, (enabled: boolean) => {
-    app.setLoginItemSettings({ openAtLogin: enabled });
-    const settings = app.getLoginItemSettings();
-    if (settings.openAtLogin !== enabled || (enabled && settings.status === "requires-approval")) {
-      throw new Error("Login item setting was not approved");
-    }
-    return settings.openAtLogin;
-  });
+  guarded(IPC_CHANNELS.getLoginItem, getLoginItem);
+  guarded(IPC_CHANNELS.setLoginItem, setLoginItem);
   guarded(IPC_CHANNELS.openVault, async () => {
     const status = await getStatus();
     const target = status.vault;
@@ -316,7 +326,10 @@ function registerIpc(): void {
     const result = await runAbsoluteCommand(uvPath, ["tool", "install", wheel]);
     if (result.code !== 0) return { ok: false, message: result.stderr.trim().slice(-500) || "wheel installation failed" };
     binderyPath = await findExecutable(binderyCandidates());
-    if (binderyPath) await saveBinderyPath(userDataPath("bindery-path.json"), binderyPath);
+    if (binderyPath) {
+      await saveBinderyPath(userDataPath("bindery-path.json"), binderyPath);
+      if (daemon.state.status === "unavailable" || daemon.state.status === "retrying") void daemon.start();
+    }
     return binderyPath ? { ok: true, message: "Bindery wheel installed" } : { ok: false, message: "Bindery installed but executable was not found" };
   });
   guarded(IPC_CHANNELS.selectVault, async () => {
@@ -363,34 +376,63 @@ function placeTrayNearClockOnFirstRun(): void {
   }
 }
 
+function trayImage(active = false): Electron.NativeImage {
+  if (process.platform === "darwin") return safeNativeImage(active ? "trayActiveTemplate.png" : "trayTemplate.png");
+  if (process.platform === "win32") return safeNativeImage("icon.ico");
+  return safeNativeImage("icon.png").resize({ width: 24, height: 24 });
+}
+
+async function linuxTrayAvailable(): Promise<boolean> {
+  const gdbus = await findExecutable(commandCandidates("gdbus"));
+  if (!gdbus) return false;
+  const result = await runAbsoluteCommand(gdbus, [
+    "call", "--session", "--dest", "org.kde.StatusNotifierWatcher",
+    "--object-path", "/StatusNotifierWatcher", "--method", "org.freedesktop.DBus.Properties.Get",
+    "org.kde.StatusNotifierWatcher", "IsStatusNotifierHostRegistered",
+  ], 1_500);
+  return result.code === 0 && result.stdout.trim() === "(<true>,)";
+}
+
 async function createTray(): Promise<void> {
-  const language = app.getLocale().toLowerCase().startsWith("en") ? "en" : "ja";
-  const copy = JSON.parse(await readFile(path.join(app.getAppPath(), "src", "copy", `${language}.json`), "utf8")) as Record<string, string>;
+  if (process.platform === "linux" && !await linuxTrayAvailable()) return;
+  const language = app.getLocale().toLowerCase().startsWith("ja") ? "ja" : "en";
+  trayCopy = JSON.parse(await readFile(path.join(app.getAppPath(), "src", "copy", `${language}.json`), "utf8")) as Record<string, string>;
+  if (quitting) return;
   placeTrayNearClockOnFirstRun();
-  tray = new Tray(safeNativeImage("trayTemplate.png"));
-  tray.setToolTip("Bindery");
+  const image = trayImage();
+  if (image.isEmpty()) return;
   const menu = Menu.buildFromTemplate([
-    { label: copy["actions.openBindery"], click: showDashboard },
-    { label: copy["actions.syncNow"], click: () => { void syncNow().catch(() => { void appendSafeLog("Tray sync failed"); }); } },
+    { label: trayCopy["actions.openBindery"], click: showDashboard },
+    { label: trayCopy["actions.syncNow"], click: () => { void syncNow().catch(() => { void appendSafeLog("Tray sync failed"); }); } },
     { type: "separator" },
-    { label: copy["actions.quit"], role: "quit" },
+    { label: trayCopy["actions.quit"], role: "quit" },
   ]);
-  tray.on("click", showDashboard);
-  tray.on("right-click", () => tray?.popUpContextMenu(menu));
+  const item = new Tray(image);
+  item.on("click", showDashboard);
+  if (process.platform === "darwin") item.on("right-click", () => item.popUpContextMenu(menu));
+  else item.setContextMenu(menu);
+  tray = item;
   updateTray();
 }
 
 if (!app.requestSingleInstanceLock()) {
   app.quit();
 } else {
-  app.on("second-instance", showDashboard);
+  app.on("second-instance", (_event, argv) => {
+    if (!launchedAtLogin(argv) || !tray) showDashboard();
+  });
   app.on("activate", showDashboard);
-  app.on("window-all-closed", () => {
-    // The tray remains available after the dashboard is closed.
+  app.on("window-all-closed", () => { if (!tray) app.quit(); });
+  app.on("before-quit", (event) => {
+    if (quitReady) return;
+    event.preventDefault();
+    if (quitting) return;
+    quitting = true;
+    void daemon.stop().finally(() => { quitReady = true; app.quit(); });
   });
   app.on("will-quit", () => { tray?.destroy(); tray = null; });
 
-  void app.whenReady().then(() => {
+  void app.whenReady().then(async () => {
     configureRendererTrust({ packaged: app.isPackaged, indexPath: path.join(app.getAppPath(), "dist", "index.html") });
     registerIpc();
     if (process.platform === "darwin") {
@@ -398,7 +440,10 @@ if (!app.requestSingleInstanceLock()) {
         { role: "appMenu" }, { role: "fileMenu" }, { role: "editMenu" }, { role: "windowMenu" },
       ]));
     }
-    showDashboard();
-    void createTray().catch(() => { void appendSafeLog("Tray could not be created"); });
+    void daemon.start();
+    const automatic = launchedAtLogin(process.argv);
+    if (!automatic) showDashboard();
+    await createTray().catch(() => { void appendSafeLog("Tray could not be created"); });
+    if (automatic && !tray) showDashboard();
   });
 }

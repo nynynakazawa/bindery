@@ -112,7 +112,7 @@
   "common.actionFailed": "Could not complete the action",
   "actions.openBindery": "Open Bindery",
   "actions.quit": "Quit",
-  "actions.reveal": "Show in Finder",
+  "actions.reveal": "Show in folder",
   "actions.obsidian": "Open in Obsidian",
   "actions.register": "Register again",
   "actions.registering": "Registering",
@@ -205,5 +205,11 @@
   "settings.login": "Open at login",
   "settings.loginFailed": "Could not save the login setting",
   "settings.loginReadFailed": "Could not load the login setting",
-  "settings.log": "App log"
+  "settings.log": "App log",
+  "sync.scheduler.unsupported": "Unavailable on this system",
+  "daemon.starting": "Daemon starting",
+  "daemon.running": "Daemon running",
+  "daemon.external": "Daemon managed externally",
+  "daemon.retrying": "Daemon stopped. Retrying.",
+  "daemon.unavailable": "Bindery CLI unavailable"
 }

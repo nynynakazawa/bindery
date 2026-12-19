@@ -37,7 +37,17 @@ export interface ClientsInfo {
 
 export type SyncGitState = "ok" | "error" | "blocked" | "offline" | "never";
 export type SyncIndexState = "ok" | "error" | "skipped" | "never";
-export type SchedulerState = "installed" | "absent";
+export type SchedulerState = "installed" | "absent" | "unsupported";
+
+export interface DaemonInfo {
+  running: boolean;
+  pid?: number | null;
+}
+
+export interface DaemonState {
+  status: "starting" | "running" | "external" | "retrying" | "unavailable";
+  pid?: number;
+}
 
 export interface SyncInfo {
   configured: boolean;
@@ -60,6 +70,7 @@ export interface SyncInfo {
   secret_paths?: string[];
   conflict_paths?: string[];
   scheduler: SchedulerState;
+  daemon?: DaemonInfo;
   interval_seconds: number | null;
   peers: string[];
   error: string | null;
@@ -71,6 +82,7 @@ export interface BinderySnapshot {
   sync: SyncInfo;
   refreshed_at: string;
   syncing: boolean;
+  daemon?: DaemonState;
 }
 
 export interface CommandResult {
