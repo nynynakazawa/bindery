@@ -16,6 +16,7 @@ export const IPC_CHANNELS = {
   search: "notes:search",
   listNotes: "notes:list",
   readNote: "notes:read",
+  writeNote: "notes:write",
   recent: "notes:recent",
   ranking: "notes:ranking",
   openInObsidian: "notes:open-in-obsidian",

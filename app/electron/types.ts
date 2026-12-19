@@ -130,23 +130,35 @@ export interface SearchEntry {
   score: number;
 }
 
-export interface NoteSummary {
+export interface NoteLease {
+  holder: string;
+  expires_at: string;
+}
+
+export interface NoteDocument {
   path: string;
   title: string;
-  project: string | null;
+  updated_at: string;
   tags: string[];
-  tier: string | null;
-  mtime: number | string | null;
-  chunks: number;
-  uses: number;
-  impressions: number;
-  last_used: number | string | null;
+  content: string;
+  lease: NoteLease | null;
+}
+
+export interface NoteSummary extends Omit<NoteDocument, "content"> {
+  passages: number;
+  embedded: number;
 }
 
 export interface NotesData {
   notes: NoteSummary[];
-  totals: { notes: number; chunks: number; vectors: number; links: number; projects: Record<string, number> };
 }
+
+export interface NoteWrite {
+  path: string;
+  content: string;
+}
+
+export type NoteWriteResult = { ok: true; path: string } | { ok: false; error: string; lease?: NoteLease };
 
 export interface RecentEntry {
   path: string;
@@ -159,14 +171,6 @@ export interface RankingData {
   most_used: Array<{ path: string; title: string; uses: number }>;
   most_shown: Array<{ path: string; title: string; impressions: number }>;
   top_queries: Array<{ text: string; count: number; avg_hits: number }>;
-}
-
-export interface NoteDocument {
-  path: string;
-  title: string;
-  frontmatter: Record<string, unknown>;
-  body: string;
-  mtime: number | string | null;
 }
 
 export type CliResponse<T> = (T & { error: null }) | { error: string };
@@ -190,6 +194,7 @@ export interface BinderyApi {
   search(query: string): Promise<CliResponse<{ results: SearchEntry[] }>>;
   listNotes(): Promise<CliResponse<NotesData>>;
   readNote(relPath: string): Promise<NoteResponse>;
+  writeNote(note: NoteWrite): Promise<NoteWriteResult>;
   recent(): Promise<CliResponse<{ entries: RecentEntry[] }>>;
   ranking(): Promise<CliResponse<RankingData>>;
   openInObsidian(relPath: string): Promise<void>;

@@ -22,7 +22,7 @@ import { DaemonSupervisor } from "./daemon";
 import { resolveVaultFile } from "./vaultPath";
 import type {
   BinderySnapshot, ClientsInfo, CliResponse, CommandResult, NoteDocument, NoteResponse,
-  ClientPermissions, NotesData, PermissionChange, PermissionUpdate, RankingData, RecentEntry, SearchEntry, StatusInfo, SyncInfo,
+  ClientPermissions, NoteLease, NotesData, NoteWrite, NoteWriteResult, PermissionChange, PermissionUpdate, RankingData, RecentEntry, SearchEntry, StatusInfo, SyncInfo,
 } from "./types";
 
 const emptyStatus = (error: string): StatusInfo => ({ version: "unknown", vault: "", vault_exists: false, indexed: false, notes: null, passages: null, embedded: null, semantic: "unknown", state_dir: "", error });
@@ -243,7 +243,9 @@ async function resolveNoteActionPath(relative: string, status?: StatusInfo): Pro
 async function readNote(relative: string): Promise<NoteResponse> {
   const markdown = /\.md$/iu.test(relative);
   const note = markdown
-    ? await dashboardJson<NoteDocument>(["read", "--json", "--", relative], "Could not read the note")
+    ? contractResponse(await runContract<NoteDocument>(["notes", "show", "--json", "--", relative]),
+      (document) => typeof document.content === "string" && typeof document.path === "string" &&
+        typeof document.title === "string" && Array.isArray(document.tags), "Could not read the note")
     : { error: "Expected a Markdown note" };
   if (note.error === null) return note;
   // The review list comes from a snapshot that already identifies its Vault.
@@ -251,6 +253,26 @@ async function readNote(relative: string): Promise<NoteResponse> {
   const canReveal = (markdown || status !== undefined) &&
     await resolveNoteActionPath(relative, status).then(() => true, () => false);
   return { ...note, canReveal };
+}
+
+async function listNotes(): Promise<CliResponse<NotesData>> {
+  return contractResponse(await runContract<NotesData>(["notes", "list", "--json"]), ({ notes }) =>
+    Array.isArray(notes) && notes.every((note) => typeof note?.path === "string" && typeof note.title === "string" &&
+      typeof note.updated_at === "string" && Array.isArray(note.tags) &&
+      Number.isInteger(note.passages) && Number.isInteger(note.embedded)), "Note index unavailable");
+}
+
+async function writeNote({ path: relative, content }: NoteWrite): Promise<NoteWriteResult> {
+  const result = await runContract<Extract<NoteWriteResult, { ok: true }> | (ContractFailure & { lease?: NoteLease })>(
+    ["notes", "write", "--json", "--", relative], { stdin: content, client: "gui" });
+  if (result?.output.code === 3 && result.value?.ok === false && result.value.error === "lease_held") {
+    const lease = "lease" in result.value ? result.value.lease : undefined;
+    return { ok: false, error: "lease_held", lease };
+  }
+  const response = contractResponse(result, (value) => value.ok === true && "path" in value &&
+    typeof value.path === "string", "Could not save the note");
+  return response.error === null && response.ok ? { ok: true, path: response.path } :
+    { ok: false, error: response.error ?? "Could not save the note" };
 }
 
 function getConfiguredVault(status: StatusInfo): string {
@@ -297,8 +319,9 @@ function registerIpc(): void {
   guarded(IPC_CHANNELS.search, (query: string) => query.trim()
     ? dashboardJson<{ results: SearchEntry[] }>(["search", "--json", "--", query], "Search unavailable")
     : { results: [], error: null });
-  guarded(IPC_CHANNELS.listNotes, () => dashboardJson<NotesData>(["notes", "--json"], "Note index unavailable"));
+  guarded(IPC_CHANNELS.listNotes, listNotes);
   guarded(IPC_CHANNELS.readNote, readNote);
+  guarded(IPC_CHANNELS.writeNote, writeNote);
   guarded(IPC_CHANNELS.recent, () => dashboardJson<{ entries: RecentEntry[] }>(["recent", "--json", "--limit", "20"], "Recent records unavailable"));
   guarded(IPC_CHANNELS.ranking, () => dashboardJson<RankingData>(["ranking", "--json", "--limit", "10"], "Rankings unavailable"));
   guarded(IPC_CHANNELS.openInObsidian, async (relative: string) => {

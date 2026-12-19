@@ -20,6 +20,7 @@ contextBridge.exposeInMainWorld("bindery", {
   search: (query) => ipcRenderer.invoke(IPC_CHANNELS.search, query),
   listNotes: () => ipcRenderer.invoke(IPC_CHANNELS.listNotes),
   readNote: (relative) => ipcRenderer.invoke(IPC_CHANNELS.readNote, relative),
+  writeNote: (note) => ipcRenderer.invoke(IPC_CHANNELS.writeNote, note),
   recent: () => ipcRenderer.invoke(IPC_CHANNELS.recent),
   ranking: () => ipcRenderer.invoke(IPC_CHANNELS.ranking),
   openInObsidian: (relative) => ipcRenderer.invoke(IPC_CHANNELS.openInObsidian, relative),

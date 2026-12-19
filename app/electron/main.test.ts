@@ -118,3 +118,36 @@ it("reads and changes permissions using the GUI contract", async () => {
   expect(() => invoke(IPC_CHANNELS.setClientPermission, { id: "--vault", permission: "write", enabled: false }))
     .toThrow("Invalid permission change");
 });
+
+it("maps the indexed notes and full document contract and sends the Markdown as stdin", async () => {
+  const summary = { path: "folder/日本語.md", title: "Title", updated_at: "2026-12-19T09:30:00Z", tags: ["tag"], lease: null };
+  const notes = [{ ...summary, passages: 4, embedded: 2 }];
+  const content = "---\ntitle: Title\n---\n段落\n";
+  const note = { ...summary, content };
+  const lease = { holder: "codex@laptop", expires_at: "2026-12-19T09:40:00Z" };
+
+  runJsonCommand.mockResolvedValueOnce({ value: { notes }, output: { code: 0 } })
+    .mockResolvedValueOnce({ value: note, output: { code: 0 } })
+    .mockResolvedValueOnce({ value: { ok: false, error: "lease_held", lease }, output: { code: 3 } })
+    .mockResolvedValueOnce({ value: { ok: true, path: note.path }, output: { code: 0 } });
+
+  expect(await invoke(IPC_CHANNELS.listNotes)).toEqual({ notes, error: null });
+  expect(await invoke(IPC_CHANNELS.readNote, note.path)).toEqual({ ...note, error: null });
+  expect(await invoke(IPC_CHANNELS.writeNote, { path: note.path, content })).toEqual({ ok: false, error: "lease_held", lease });
+  expect(await invoke(IPC_CHANNELS.writeNote, { path: note.path, content })).toEqual({ ok: true, path: note.path });
+  expect(runJsonCommand.mock.calls.map(([, args]) => args)).toEqual([
+    ["notes", "list", "--json"],
+    ["notes", "show", "--json", "--", note.path],
+    ["notes", "write", "--json", "--", note.path],
+    ["notes", "write", "--json", "--", note.path],
+  ]);
+  expect(runJsonCommand.mock.calls[2][2]).toMatchObject({ client: "gui", stdin: content });
+  expect(() => invoke(IPC_CHANNELS.writeNote, { path: "../outside.md", content })).toThrow("Invalid Vault-relative path");
+  expect(() => invoke(IPC_CHANNELS.writeNote, { path: "text.txt", content })).toThrow("Expected a Markdown note");
+  expect(() => invoke(IPC_CHANNELS.writeNote, { path: note.path, content: "あ".repeat(700_000) })).toThrow("2 MiB");
+});
+
+it("does not confuse an older note payload with the editable contract", async () => {
+  runJsonCommand.mockResolvedValueOnce({ value: { notes: [{ path: "note.md", title: "Old", mtime: 1 }] }, output: { code: 0 } });
+  expect(await invoke(IPC_CHANNELS.listNotes)).toEqual({ error: "Note index unavailable" });
+});

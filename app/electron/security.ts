@@ -2,8 +2,8 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { IPC_CHANNELS } from "./channels";
-import { permissions } from "./contract";
-import type { Permission, PermissionChange } from "./types";
+import { NOTE_BYTES_LIMIT, permissions } from "./contract";
+import type { NoteWrite, Permission, PermissionChange } from "./types";
 import { assertRelativePath } from "./vaultPath";
 
 export { IPC_CHANNELS } from "./channels";
@@ -107,6 +107,15 @@ export function validateIpcRequest(channel: string, args: unknown, senderUrl: st
       assertRelativePath(args);
       if (!/\.md$/iu.test(args)) throw new Error("Expected a Markdown note");
       return;
+    case IPC_CHANNELS.writeNote: {
+      const note = args as Partial<NoteWrite> | null;
+      assertRelativePath(note?.path);
+      if (!/\.md$/iu.test(note.path)) throw new Error("Expected a Markdown note");
+      if (typeof note.content !== "string" || note.content.includes("\0") || Buffer.byteLength(note.content, "utf8") > NOTE_BYTES_LIMIT) {
+        throw new Error("Invalid Markdown content or note exceeds 2 MiB");
+      }
+      return;
+    }
     case IPC_CHANNELS.readNote:
     case IPC_CHANNELS.revealInFinder:
       assertRelativePath(args);

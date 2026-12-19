@@ -223,5 +223,20 @@
   "permissions.review": "Review",
   "permissions.links": "Links",
   "permissions.reindex": "Reindex",
-  "permissions.status": "Status"
+  "permissions.status": "Status",
+  "index.embedding": "Embeddings",
+  "index.embedding.all": "All embedding states",
+  "index.embedding.complete": "Complete",
+  "index.embedding.partial": "Partial",
+  "index.embedding.none": "None",
+  "note.markdown": "Markdown source",
+  "note.edit": "Edit",
+  "note.save": "Save",
+  "note.saving": "Saving…",
+  "note.discard": "Discard unsaved changes?",
+  "note.lease": "Editing locked by {holder} until {time}",
+  "note.leasePending": "Another editor has locked this note.",
+  "note.saveFailed": "Could not save the note",
+  "note.tooLarge": "Notes are limited to 2 MiB.",
+  "note.changedOnDisk": "The note changed on disk. Copy your draft before reopening the editor."
 }
