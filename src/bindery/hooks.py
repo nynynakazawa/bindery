@@ -50,11 +50,26 @@ def is_bindery_hook(argv: object, client: str) -> bool:
     path to the script, ``bindery.exe``, and ``python -m bindery``.
     """
     if isinstance(argv, str):
+        # The settings file may have been written by hand, on another OS, or
+        # by an older Bindery, so both quoting conventions are tried whatever
+        # this OS is: POSIX for '/path with space/bindery', Windows for an
+        # unquoted C:\tools\bindery.exe (POSIX splitting eats backslashes).
+        return any(_is_bindery_argv(split, client) for split in _splits(argv))
+    return _is_bindery_argv(argv, client)
+
+
+def _splits(command: str) -> list[list[str]]:
+    splits = []
+    for posix in (True, False):
         try:
-            argv = shlex.split(argv, posix=os.name != "nt")
+            parts = shlex.split(command, posix=posix)
         except ValueError:
-            return False
-        argv = [arg.strip('"') for arg in argv]
+            continue
+        splits.append(parts if posix else [arg.strip('"') for arg in parts])
+    return splits
+
+
+def _is_bindery_argv(argv: object, client: str) -> bool:
     if not isinstance(argv, list) or not all(isinstance(arg, str) for arg in argv):
         return False
     if len(argv) < 3 or argv[-2:] != ["hook", client]:

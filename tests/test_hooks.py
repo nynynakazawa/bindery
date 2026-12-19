@@ -53,10 +53,16 @@ def _claude_stop(home):
     "bindery hook claude",
     "/opt/tools/bin/bindery hook claude",
     "'/path with space/bindery' hook claude",
+    "C:\\tools\\bindery.exe hook claude",
+    '"C:\\Program Files\\Bindery\\bindery.exe" hook claude',
     ["C:\\tools\\bindery.exe", "hook", "claude"],
     ["/usr/bin/python3", "-m", "bindery", "hook", "claude"],
 ])
-def test_bindery_hooks_are_recognised_in_any_form(command):
+@pytest.mark.parametrize("os_name", ["posix", "nt"])
+def test_bindery_hooks_are_recognised_in_any_form(command, os_name, monkeypatch):
+    # A settings file can be written on one OS and read on another, so the
+    # answer must not depend on where the check runs.
+    monkeypatch.setattr(hooks.os, "name", os_name)
     assert hooks.is_bindery_hook(command, "claude")
 
 
