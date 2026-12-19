@@ -398,6 +398,7 @@ def test_windows_name_rules(rel, ok):
     assert (portable.windows_name_problem(rel) is None) is ok
 
 
+@pytest.mark.skipif(os.name == "nt", reason="requires a filesystem that can create POSIX-only names")
 def test_posix_reports_names_a_windows_peer_cannot_write(tmp_path):
     ca, remote = _init(tmp_path, {"a:b.md": b"colon\n", "con.md": b"device\n", "fine.md": b"ok\n"})
     result = _ok(ca, include_paths=True)
@@ -409,34 +410,58 @@ def test_posix_reports_names_a_windows_peer_cannot_write(tmp_path):
 
 
 def test_windows_peer_keeps_but_does_not_write_unrepresentable_names(tmp_path, monkeypatch):
-    ca, remote = _init(tmp_path, {"a:b.md": b"colon v1\n", "fine.md": b"ok\n"})
-    _ok(ca)
+    ca, remote = _init(tmp_path)
     cb = _join(ca, remote, tmp_path)
-
     monkeypatch.setattr(sync.sys, "platform", "win32")
+
+    # Publish the POSIX peer's files directly to the bare remote so this test
+    # also exercises the receiving side on a native Windows filesystem.
+    paths = sync.paths_for(ca)
+    state = sync._load_state(paths)
+    master = sync.load_key(ca, state, paths)
+    sync_id = state["sync_id"]
+    name = "odd?.md"
+
+    def publish(files, previous_head=None):
+        previous_hash, generation = None, 0
+        if previous_head:
+            sync._fetch(paths)
+            _, previous_hash, generation = sync._read_remote_manifest(paths, master, sync_id, previous_head)
+        entries = {
+            rel: {"sha256": sync._sha256(data), "size": len(data), "machine": state["machine"]}
+            for rel, data in files.items()
+        }
+        sync._write_encrypted_tree(
+            paths, ca, master, sync_id, entries, generation + 1, previous_hash,
+            read_previous=files.get,
+        )
+        commit = sync._git_commit(paths, local_head=None, remote_head=previous_head)
+        sync._push(paths, commit)
+
+    publish({name: b"v1\n", "fine.md": b"ok\n"})
     result = _ok(cb, include_paths=True)
     assert (cb.vault / "fine.md").read_bytes() == b"ok\n"
-    assert not (cb.vault / "a:b.md").exists()
-    assert result.status["unportable_paths"] == ["a:b.md"]
-    assert _remote_files(cb, remote)["a:b.md"] == b"colon v1\n", "a Windows peer must not publish a deletion"
+    assert sorted(path.name for path in cb.vault.glob("*.md")) == ["fine.md"]
+    assert result.status["unportable_paths"] == [name]
+    assert _remote_files(cb, remote)[name] == b"v1\n", "a Windows peer must not publish a deletion"
 
     (cb.vault / "from-windows.md").write_bytes(b"hello\r\n")
     _ok(cb)
-    monkeypatch.setattr(sync.sys, "platform", "linux")
-    (ca.vault / "a:b.md").write_bytes(b"colon v2\n")
-    _ok(ca)
-    assert (ca.vault / "from-windows.md").read_bytes() == b"hello\n"
-
-    monkeypatch.setattr(sync.sys, "platform", "win32")
+    files = _remote_files(cb, remote)
+    assert files["from-windows.md"] == b"hello\n"
+    assert files[name] == b"v1\n"
+    publish({**files, name: b"v2\n"}, _head(remote))
     _ok(cb)
-    assert not (cb.vault / "a:b.md").exists()
-    assert _remote_files(cb, remote)["a:b.md"] == b"colon v2\n"
+    assert sorted(path.name for path in cb.vault.glob("*.md")) == ["fine.md", "from-windows.md"]
+    assert _remote_files(cb, remote)[name] == b"v2\n"
+    if os.name != "nt":
+        monkeypatch.setattr(sync.sys, "platform", "linux")
+        _ok(ca)
+        assert (ca.vault / name).read_bytes() == b"v2\n"
+        assert (ca.vault / "from-windows.md").read_bytes() == b"hello\n"
 
-    monkeypatch.setattr(sync.sys, "platform", "linux")
-    _ok(ca)
-    assert (ca.vault / "a:b.md").read_bytes() == b"colon v2\n"
 
-
+@pytest.mark.skipif(os.name == "nt", reason="Windows uses backslashes as path separators")
 def test_backslash_in_a_posix_name_is_skipped_and_reported(tmp_path):
     ca, remote = _init(tmp_path, {"back\\slash.md": b"odd\n", "fine.md": b"ok\n"})
     result = _ok(ca, include_paths=True)

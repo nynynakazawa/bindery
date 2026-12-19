@@ -191,8 +191,10 @@ def test_a_codex_account_home_is_written_as_toml(config, home):
     main(["install", "codex:codexb", "--write", "--vault", str(config.vault)])
 
     body = (home / ".codex-homes" / "codexb" / "config.toml").read_text(encoding="utf-8")
-    assert "[mcp_servers.bindery]" in body
-    assert str(config.vault) in body
+    entry = tomllib.loads(body)["mcp_servers"]["bindery"]
+    args = entry["args"]
+    assert args[args.index("--vault") + 1] == str(config.vault)
+    assert entry["env"]["BINDERY_VAULT"] == str(config.vault)
 
 
 def test_installing_everything_reaches_every_client(config, home):

@@ -27,7 +27,7 @@ import uuid
 from collections.abc import Callable
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from urllib.parse import unquote, urlparse
 
 from cryptography.hazmat.primitives import hashes
@@ -220,7 +220,11 @@ def validate_remote(value: str, *, allow_public_host: bool = False) -> Remote:
         parsed = urlparse(raw)
         if parsed.netloc or parsed.username or parsed.password:
             raise SyncError("file://host remotes are not allowed")
-        path = Path(unquote(parsed.path))
+        local_path = unquote(parsed.path)
+        # pathlib emits file:///C:/... for a Windows drive, but Path expects C:/...
+        if os.name == "nt" and re.match(r"^/[A-Za-z]:/", local_path):
+            local_path = local_path[1:]
+        path = Path(local_path)
         if not path.is_absolute():
             raise SyncError("file:// remote path must be absolute")
         return Remote(raw, "file", path=path, display=raw)
@@ -247,7 +251,7 @@ def validate_remote(value: str, *, allow_public_host: bool = False) -> Remote:
     # A drive-qualified path (C:\remotes\vault.git) also matches the scp
     # pattern below with host "C". Git treats it as a local path on Windows,
     # and so must this check, or a Windows user can only use file:// URLs.
-    if platforms.is_windows() and re.match(r"[A-Za-z]:[\\/]", raw):
+    if (os.name == "nt" or platforms.is_windows()) and re.match(r"[A-Za-z]:[\\/]", raw):
         return Remote(raw, "path", path=Path(raw), display=raw)
 
     # scp syntax.  A colon is required.
@@ -1074,8 +1078,8 @@ def _content_for_entry(paths: SyncPaths, master: bytes, sync_id: str, entry: dic
 
 
 def _conflict_path(rel: str, sha: str) -> str:
-    path = Path(rel)
-    return str(path.with_name(f"{path.stem}.conflict-{sha[:12]}{path.suffix}"))
+    path = PurePosixPath(rel)
+    return path.with_name(f"{path.stem}.conflict-{sha[:12]}{path.suffix}").as_posix()
 
 
 def _changed(entry: dict | None, base: dict | None) -> bool:
