@@ -597,7 +597,8 @@ bindery install --hooks --write    # apply
 ```
 
 - Claude Code: adds a `hooks.Stop` entry running `bindery hook claude` to
-  `~/.claude/settings.json`. Your other hooks and settings (and comments) stay,
+  `~/.claude/settings.json` (`$CLAUDE_CONFIG_DIR/settings.json` when
+  `CLAUDE_CONFIG_DIR` is set). Your other hooks and settings (and comments) stay,
   and a second run adds nothing.
 - Codex: adds `notify = ["bindery", "hook", "codex"]` above the first table of
   `~/.codex/config.toml` and of each `~/.codex-homes/*/config.toml`. Codex

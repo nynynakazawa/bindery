@@ -671,7 +671,8 @@ bindery hook <client> [...]     # エージェントの Stop フック用。残�
   エージェントの終了を止めてしまうため、同期の失敗（`blocked` は 2）がそこに漏れないようにしています。
 - フックは `bindery install --hooks [--write]` と `bindery setup --write`（手順 5/6）で自動登録します
   （実装は `bindery/hooks.py`）。どちらのファイルも利用者の設定が多いので、上書きせずにマージします。
-  - Claude Code: `~/.claude/settings.json` の `hooks.Stop` に
+  - Claude Code: `~/.claude/settings.json`（`CLAUDE_CONFIG_DIR` があれば `$CLAUDE_CONFIG_DIR/settings.json`。
+    Claude Code 本体が `.claude.json` も `settings.json` もその配下から読むため）の `hooks.Stop` に
     `{"hooks":[{"type":"command","command":"<bindery> hook claude","timeout":30}]}` を追加します。
     他のフック・キー・Stop の既存項目は残し、JSONC の編集（`bindery/jsonc.py`）を使うのでコメントも
     残ります。既に `bindery hook claude`（テンプレートの素の形、絶対パス、`python -m bindery` の形の

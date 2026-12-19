@@ -115,6 +115,21 @@ def test_claude_template_form_counts_as_registered(config, home):
     assert path.read_text(encoding="utf-8") == original
 
 
+def test_claude_hook_goes_under_claude_config_dir(config, home, monkeypatch):
+    account = home / "accounts" / "b"
+    account.mkdir(parents=True)
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(account))
+    assert hooks.claude_settings_path() == account / "settings.json"
+    assert _install(config, "claude", "--write") == 0
+    data = jsonc.loads((account / "settings.json").read_text(encoding="utf-8"))
+    assert data["hooks"]["Stop"][0]["hooks"][0]["command"] == f"{BINDERY} hook claude"
+    assert not (home / ".claude" / "settings.json").exists()
+
+
+def test_claude_settings_path_defaults_to_dot_claude(home):
+    assert hooks.claude_settings_path() == home / ".claude" / "settings.json"
+
+
 def test_claude_settings_with_comments_keep_them(config, home):
     path = home / ".claude" / "settings.json"
     path.write_text('{\n  // my settings\n  "model": "opus",\n}\n', encoding="utf-8")

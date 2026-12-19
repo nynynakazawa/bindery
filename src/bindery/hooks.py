@@ -4,7 +4,8 @@ The hooks only make syncing faster - the daemon notices changed files anyway -
 so registering them must never cost the user anything they had. Both targets
 are files the user edits by hand:
 
-- Claude Code's ``~/.claude/settings.json``: an entry is appended to
+- Claude Code's ``~/.claude/settings.json`` (``$CLAUDE_CONFIG_DIR/settings.json``
+  when that is set): an entry is appended to
   ``hooks.Stop``; every other hook and key stays, and the file is edited in
   place so comments survive (:mod:`bindery.jsonc`).
 - Codex's ``config.toml``: Codex runs a single ``notify`` program. When there
@@ -26,7 +27,7 @@ import shlex
 import tomllib
 from pathlib import Path
 
-from . import jsonc
+from . import clients_registry, jsonc
 
 #: The outcome of a registration, as reported to the user.
 ADDED = "added"
@@ -91,8 +92,14 @@ def command_line(argv: list[str]) -> str:
 # --------------------------------------------------------------- Claude Code
 
 
-def claude_settings_path(home: Path | None = None) -> Path:
-    return (home or Path.home()) / ".claude" / "settings.json"
+def claude_settings_path() -> Path:
+    """Claude Code's user settings: ``$CLAUDE_CONFIG_DIR/settings.json`` when set.
+
+    Claude Code keeps both ``.claude.json`` and ``settings.json`` under
+    ``CLAUDE_CONFIG_DIR`` (used for a second account), so the hook has to go
+    where that Claude Code reads it, not into the default ``~/.claude``.
+    """
+    return clients_registry.expand("{ENV:CLAUDE_CONFIG_DIR|~/.claude}") / "settings.json"
 
 
 def register_claude(raw: str, command: str) -> tuple[str, str]:
