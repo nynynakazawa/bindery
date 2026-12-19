@@ -1,3 +1,6 @@
+import type { Permission } from "./contract";
+export type { Permission } from "./contract";
+
 export type KnownClient = "claude" | "codex" | "antigravity";
 
 export interface ClientInfo {
@@ -7,6 +10,27 @@ export interface ClientInfo {
   registered: boolean;
   config_path: string;
   vault: string | null;
+}
+
+export interface ClientPermissions {
+  id: string;
+  label: string;
+  group: "major" | "other";
+  detected: boolean;
+  permissions: Record<Permission, boolean>;
+}
+
+export interface PermissionChange {
+  id: string;
+  permission: Permission;
+  enabled: boolean;
+}
+
+export interface PermissionUpdate {
+  ok: true;
+  id: string;
+  permission: Permission;
+  value: boolean;
 }
 
 export interface ConnectionInfo {
@@ -161,6 +185,8 @@ export interface BinderyApi {
   initSync(remote: string): Promise<CommandResult>;
   pairSync(remote: string): Promise<CommandResult>;
   installScheduler(): Promise<CommandResult>;
+  listClientPermissions(): Promise<CliResponse<{ clients: ClientPermissions[] }>>;
+  setClientPermission(change: PermissionChange): Promise<CliResponse<PermissionUpdate>>;
   search(query: string): Promise<CliResponse<{ results: SearchEntry[] }>>;
   listNotes(): Promise<CliResponse<NotesData>>;
   readNote(relPath: string): Promise<NoteResponse>;

@@ -211,5 +211,17 @@
   "daemon.running": "Daemon running",
   "daemon.external": "Daemon managed externally",
   "daemon.retrying": "Daemon stopped. Retrying.",
-  "daemon.unavailable": "Bindery CLI unavailable"
+  "daemon.unavailable": "Bindery CLI unavailable",
+  "permissions.title": "Client permissions",
+  "permissions.other": "Other AI",
+  "permissions.loadFailed": "Could not load client permissions",
+  "permissions.saveFailed": "Could not save the permission",
+  "permissions.search": "Search",
+  "permissions.read": "Read",
+  "permissions.write": "Write",
+  "permissions.learn": "Learn",
+  "permissions.review": "Review",
+  "permissions.links": "Links",
+  "permissions.reindex": "Reindex",
+  "permissions.status": "Status"
 }

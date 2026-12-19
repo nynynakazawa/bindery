@@ -211,5 +211,17 @@
   "daemon.running": "デーモン稼働中",
   "daemon.external": "外部のデーモンに接続",
   "daemon.retrying": "デーモンが停止しました。再起動を試みます",
-  "daemon.unavailable": "Bindery CLI を利用できません"
+  "daemon.unavailable": "Bindery CLI を利用できません",
+  "permissions.title": "クライアントの権限",
+  "permissions.other": "その他のAI",
+  "permissions.loadFailed": "クライアントの権限を読み込めませんでした",
+  "permissions.saveFailed": "権限を保存できませんでした",
+  "permissions.search": "検索",
+  "permissions.read": "読み取り",
+  "permissions.write": "書き込み",
+  "permissions.learn": "学習",
+  "permissions.review": "レビュー",
+  "permissions.links": "リンク",
+  "permissions.reindex": "索引の再構築",
+  "permissions.status": "状態の確認"
 }

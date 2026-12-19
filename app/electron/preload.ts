@@ -15,6 +15,8 @@ contextBridge.exposeInMainWorld("bindery", {
   initSync: (remote: string) => ipcRenderer.invoke(IPC_CHANNELS.initSync, remote),
   pairSync: (remote: string) => ipcRenderer.invoke(IPC_CHANNELS.pairSync, remote),
   installScheduler: () => ipcRenderer.invoke(IPC_CHANNELS.installScheduler),
+  listClientPermissions: () => ipcRenderer.invoke(IPC_CHANNELS.listClientPermissions),
+  setClientPermission: (change) => ipcRenderer.invoke(IPC_CHANNELS.setClientPermission, change),
   search: (query) => ipcRenderer.invoke(IPC_CHANNELS.search, query),
   listNotes: () => ipcRenderer.invoke(IPC_CHANNELS.listNotes),
   readNote: (relative) => ipcRenderer.invoke(IPC_CHANNELS.readNote, relative),

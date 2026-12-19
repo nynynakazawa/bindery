@@ -1,12 +1,13 @@
 import { useEffect, useState } from "react";
 import {
-  Alert, Button, CircularProgress, FormControlLabel, Radio, RadioGroup, Step, StepButton, Stepper, Switch, TextField,
+  Alert, Button, CircularProgress, FormControlLabel, Radio, RadioGroup, Step, StepButton, Stepper, TextField,
 } from "@mui/material";
 import CheckOutlined from "@mui/icons-material/CheckOutlined";
 import PlayArrowOutlined from "@mui/icons-material/PlayArrowOutlined";
 import type { BinderySnapshot, CommandResult, UvInfo } from "../types";
 import { t } from "../copy";
 import { clientLabels } from "../lib/presentation";
+import { Toggle } from "./Toggle";
 import { Panel } from "./DashboardParts";
 
 const steps = ["uv", "wheel", "vault", "clients", "sync", "scheduler"] as const;
@@ -177,11 +178,8 @@ export function SettingsView({ snapshot, onChanged, runAction }: {
       </div>}
     </Panel>
     <Panel title={t("settings.app")}>
-      <div className="settings-row">
-        <label htmlFor="login-at-start">{t("settings.login")}</label>
-        <Switch checked={login ?? false} disabled={login === undefined || loginBusy} onChange={(_, enabled) => void updateLogin(enabled)}
-          slotProps={{ input: { id: "login-at-start" } }} />
-      </div>
+      <Toggle label={t("settings.login")} checked={login ?? false} disabled={login === undefined || loginBusy}
+        onChange={(enabled) => void updateLogin(enabled)} />
       {loginError && <p role="alert" className="login-error">{loginError}</p>}
       <div className="settings-row"><span>{t("settings.log")}</span><Button color="inherit" variant="outlined" onClick={() => void runAction(api.openLog)}>{t("actions.openLog")}</Button></div>
     </Panel>

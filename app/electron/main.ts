@@ -3,6 +3,7 @@ import { appendFile, mkdir, readFile, stat } from "node:fs/promises";
 import path from "node:path";
 import {
   binderyCandidates,
+  type CommandOptions,
   commandCandidates,
   executableExists,
   findExecutable,
@@ -15,12 +16,13 @@ import {
 } from "./commands";
 import { IPC_CHANNELS, assertAbsolutePath, configureRendererTrust, parseExternalUrl, validateIpcRequest } from "./security";
 import type { IpcChannel } from "./channels";
+import { CONTRACT_BUFFER_LIMIT, contractResponse, permissions, type ContractFailure } from "./contract";
 import { getLoginItem, launchedAtLogin, setLoginItem } from "./autostart";
 import { DaemonSupervisor } from "./daemon";
 import { resolveVaultFile } from "./vaultPath";
 import type {
   BinderySnapshot, ClientsInfo, CliResponse, CommandResult, NoteDocument, NoteResponse,
-  NotesData, RankingData, RecentEntry, SearchEntry, StatusInfo, SyncInfo,
+  ClientPermissions, NotesData, PermissionChange, PermissionUpdate, RankingData, RecentEntry, SearchEntry, StatusInfo, SyncInfo,
 } from "./types";
 
 const emptyStatus = (error: string): StatusInfo => ({ version: "unknown", vault: "", vault_exists: false, indexed: false, notes: null, passages: null, embedded: null, semantic: "unknown", state_dir: "", error });
@@ -206,6 +208,25 @@ function showDashboard(): void {
 
 const DASHBOARD_OUTPUT_LIMIT = 16 * 1024 * 1024;
 
+async function runContract<T extends object>(args: string[], options?: CommandOptions) {
+  const executable = await ensureBinderyPath();
+  return executable ? runJsonCommand<T | ContractFailure>(executable, args, { maxBuffer: CONTRACT_BUFFER_LIMIT, ...options }) : undefined;
+}
+
+async function listClientPermissions(): Promise<CliResponse<{ clients: ClientPermissions[] }>> {
+  const result = await runContract<{ clients: ClientPermissions[] }>(["clients", "list", "--json"]);
+  return contractResponse(result, ({ clients }) => Array.isArray(clients) && clients.every((client) =>
+    (client.group === "major" || client.group === "other") &&
+    permissions.every((permission) => typeof client.permissions?.[permission] === "boolean")),
+  "Client permissions unavailable");
+}
+
+async function setClientPermission({ id, permission, enabled }: PermissionChange): Promise<CliResponse<PermissionUpdate>> {
+  const result = await runContract<PermissionUpdate>(["clients", "set", id, permission, enabled ? "on" : "off", "--json"]);
+  return contractResponse(result, (updated) => updated.ok === true && updated.id === id &&
+    updated.permission === permission && updated.value === enabled, "Could not update the permission");
+}
+
 function dashboardJson<T>(args: string[], error: string): Promise<CliResponse<T>> {
   return binderyJson<CliResponse<T>>(args, { error }, { maxBuffer: DASHBOARD_OUTPUT_LIMIT });
 }
@@ -259,7 +280,7 @@ function setupWheelDirectory(): string {
 }
 
 function registerIpc(): void {
-  const guarded = <Args extends [] | [string] | [boolean], T>(channel: IpcChannel, action: (...args: Args) => T): void => {
+  const guarded = <Args extends [] | [unknown], T>(channel: IpcChannel, action: (...args: Args) => T): void => {
     ipcMain.handle(channel, (event, ...args: unknown[]) => {
       if (event.sender !== dashboard?.webContents || event.senderFrame?.parent !== null || args.length > 1) {
         throw new Error("Invalid IPC invocation");
@@ -271,6 +292,8 @@ function registerIpc(): void {
 
   guarded(IPC_CHANNELS.getSnapshot, () => getSnapshot());
   guarded(IPC_CHANNELS.syncNow, syncNow);
+  guarded(IPC_CHANNELS.listClientPermissions, listClientPermissions);
+  guarded(IPC_CHANNELS.setClientPermission, setClientPermission);
   guarded(IPC_CHANNELS.search, (query: string) => query.trim()
     ? dashboardJson<{ results: SearchEntry[] }>(["search", "--json", "--", query], "Search unavailable")
     : { results: [], error: null });
@@ -389,7 +412,7 @@ async function linuxTrayAvailable(): Promise<boolean> {
     "call", "--session", "--dest", "org.kde.StatusNotifierWatcher",
     "--object-path", "/StatusNotifierWatcher", "--method", "org.freedesktop.DBus.Properties.Get",
     "org.kde.StatusNotifierWatcher", "IsStatusNotifierHostRegistered",
-  ], 1_500);
+  ], { timeout: 1_500 });
   return result.code === 0 && result.stdout.trim() === "(<true>,)";
 }
 

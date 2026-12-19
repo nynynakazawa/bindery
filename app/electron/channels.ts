@@ -11,6 +11,8 @@ export const IPC_CHANNELS = {
   initSync: "setup:init-sync",
   pairSync: "setup:pair-sync",
   installScheduler: "setup:install-scheduler",
+  listClientPermissions: "clients:list-permissions",
+  setClientPermission: "clients:set-permission",
   search: "notes:search",
   listNotes: "notes:list",
   readNote: "notes:read",

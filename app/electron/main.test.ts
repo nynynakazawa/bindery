@@ -1,9 +1,10 @@
 import { fileURLToPath, pathToFileURL } from "node:url";
 import path from "node:path";
 import { beforeAll, beforeEach, expect, it, vi } from "vitest";
+import { permissions } from "./contract";
 import { IPC_CHANNELS } from "./channels";
 
-type IpcHandler = (event: unknown, ...args: string[]) => Promise<unknown>;
+type IpcHandler = (event: unknown, ...args: unknown[]) => Promise<unknown>;
 
 const { handlers, sender, runJsonCommand, reveal } = vi.hoisted(() => ({
   handlers: new Map<string, IpcHandler>(),
@@ -65,7 +66,7 @@ beforeEach(() => {
   reveal.mockClear();
 });
 
-function invoke(channel: string, ...args: string[]) {
+function invoke(channel: string, ...args: unknown[]) {
   return handlers.get(channel)!({ sender, senderFrame: { parent: null, url: trustedUrl } }, ...args);
 }
 
@@ -99,4 +100,21 @@ it("allows Finder to reveal a non-Markdown review file without invoking the CLI 
   expect(await invoke(IPC_CHANNELS.revealInFinder, "package.json")).toBeUndefined();
   expect(reveal).toHaveBeenCalledWith(path.join(appPath, "package.json"));
   expect(runJsonCommand.mock.calls.map(([, args]) => args)).toEqual([["status", "--json"]]);
+});
+
+it("reads and changes permissions using the GUI contract", async () => {
+  const clients = [{ id: "claude", label: "Claude Code", group: "major", detected: true,
+    permissions: Object.fromEntries(permissions.map((permission) => [permission, true])) }];
+  const update = { ok: true, id: "other", permission: "write", value: false };
+  runJsonCommand.mockResolvedValueOnce({ value: { clients }, output: { code: 0 } })
+    .mockResolvedValueOnce({ value: update, output: { code: 0 } });
+
+  expect(await invoke(IPC_CHANNELS.listClientPermissions)).toEqual({ clients, error: null });
+  expect(await invoke(IPC_CHANNELS.setClientPermission, { id: "other", permission: "write", enabled: false }))
+    .toEqual({ ...update, error: null });
+  expect(runJsonCommand.mock.calls.map(([, args]) => args)).toEqual([
+    ["clients", "list", "--json"], ["clients", "set", "other", "write", "off", "--json"],
+  ]);
+  expect(() => invoke(IPC_CHANNELS.setClientPermission, { id: "--vault", permission: "write", enabled: false }))
+    .toThrow("Invalid permission change");
 });

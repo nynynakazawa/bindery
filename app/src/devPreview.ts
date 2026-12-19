@@ -1,4 +1,5 @@
-import type { BinderyApi, BinderySnapshot, NoteSummary } from "./types";
+import { permissions } from "../electron/contract";
+import type { BinderyApi, BinderySnapshot, ClientPermissions, NoteSummary } from "./types";
 
 /**
  * Sample data for looking at the UI in a plain browser (`npm run dev`).
@@ -54,6 +55,7 @@ const snapshot: BinderySnapshot = {
     error: null,
   },
   syncing: false,
+  daemon: { status: "running", pid: 2301 },
   refreshed_at: new Date().toISOString(),
 };
 
@@ -85,7 +87,25 @@ const done = { ok: true, message: "preview" };
 export function installDevPreview(): void {
   if (window.bindery) return;
   let loginItem = false;
+  const clients: ClientPermissions[] = [
+    ...snapshot.clients.clients.map(({ id, label, detected }) => ({ id, label, detected, group: "major" as const })),
+    { id: "cursor", label: "Cursor", detected: true, group: "other" as const },
+    { id: "opencode", label: "OpenCode", detected: false, group: "other" as const },
+  ].map((client) => ({
+    ...client,
+    permissions: Object.fromEntries(permissions.map((permission) => [permission, true])) as ClientPermissions["permissions"],
+  }));
   const api: BinderyApi = {
+    listClientPermissions: async () => ({ clients: structuredClone(clients), error: null }),
+    setClientPermission: async ({ id, permission, enabled }) => {
+      const group = clients.find((client) => client.id === id)?.group;
+      if (!permissions.includes(permission) || (!group && id !== "other")) return { error: "Unknown client or permission" };
+      const shared = group === "other" || id === "other";
+      for (const client of clients) {
+        if (shared ? client.group === "other" : client.id === id) client.permissions[permission] = enabled;
+      }
+      return { ok: true, id: shared ? "other" : id, permission, value: enabled, error: null };
+    },
     getSnapshot: async () => snapshot,
     syncNow: async () => {
       await new Promise((resolve) => setTimeout(resolve, 600));

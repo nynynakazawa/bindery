@@ -41,17 +41,29 @@ export async function findExecutable(candidates: string[]): Promise<string | nul
   return null;
 }
 
-export async function runAbsoluteCommand(executable: string, args: string[], timeout = COMMAND_TIMEOUT_MS, maxBuffer = MAX_OUTPUT_BYTES): Promise<CommandOutput> {
+export interface CommandOptions {
+  timeout?: number;
+  maxBuffer?: number;
+  stdin?: string;
+  client?: "gui";
+}
+
+export async function runAbsoluteCommand(executable: string, args: string[], options: CommandOptions = {}): Promise<CommandOutput> {
   if (!isAbsoluteExecutable(executable)) throw new Error("Executable must be an absolute path");
   if (args.some((arg) => typeof arg !== "string" || /[\u0000]/u.test(arg))) throw new Error("Invalid command argument");
   try {
-    const result = await execFileAsync(executable, args, {
+    const pending = execFileAsync(executable, args, {
       shell: false,
       windowsHide: true,
-      timeout,
-      maxBuffer,
+      timeout: options.timeout ?? COMMAND_TIMEOUT_MS,
+      maxBuffer: options.maxBuffer ?? MAX_OUTPUT_BYTES,
+      env: options.client ? { ...process.env, BINDERY_CLIENT: options.client } : undefined,
       encoding: "utf8",
     });
+    // A CLI can reject arguments or a lease before consuming all of stdin.
+    pending.child.stdin?.on("error", () => {});
+    pending.child.stdin?.end(options.stdin, "utf8");
+    const result = await pending;
     return { stdout: result.stdout, stderr: result.stderr, code: 0 };
   } catch (error) {
     const failure = error as NodeJS.ErrnoException & { stdout?: string; stderr?: string; code?: number | string; killed?: boolean };
@@ -66,8 +78,8 @@ export function parseJson<T>(stdout: string): T {
   return JSON.parse(trimmed) as T;
 }
 
-export async function runJsonCommand<T>(executable: string, args: string[], options: { maxBuffer?: number; timeout?: number } = {}): Promise<JsonCommandResult<T>> {
-  const output = await runAbsoluteCommand(executable, args, options.timeout, options.maxBuffer);
+export async function runJsonCommand<T>(executable: string, args: string[], options: CommandOptions = {}): Promise<JsonCommandResult<T>> {
+  const output = await runAbsoluteCommand(executable, args, options);
   try {
     return { value: parseJson<T>(output.stdout), output, error: null };
   } catch (error) {

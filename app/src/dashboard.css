@@ -292,3 +292,8 @@ button:focus-visible, summary:focus-visible, .MuiButtonBase-root.Mui-focusVisibl
   *, *::before, *::after { animation-duration: .01ms !important; animation-iteration-count: 1 !important; transition-duration: .01ms !important; }
   .heading-target { border-left: 2px solid var(--accent); padding-left: 6px; }
 }
+
+.setting-toggle.MuiFormControlLabel-root { display: flex; justify-content: space-between; gap: 8px; margin: 0; }
+.permission-group { min-width: 0; margin: 12px 0 0; border: 1px solid var(--line); border-radius: 12px; padding: 8px 14px 12px; }
+.permission-group legend { padding: 0 6px; font-weight: 600; }
+.permission-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(145px, 1fr)); gap: 0 16px; }

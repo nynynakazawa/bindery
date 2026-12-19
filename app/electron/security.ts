@@ -2,6 +2,8 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { IPC_CHANNELS } from "./channels";
+import { permissions } from "./contract";
+import type { Permission, PermissionChange } from "./types";
 import { assertRelativePath } from "./vaultPath";
 
 export { IPC_CHANNELS } from "./channels";
@@ -79,6 +81,7 @@ export function validateIpcRequest(channel: string, args: unknown, senderUrl: st
     case IPC_CHANNELS.installClients:
     case IPC_CHANNELS.writeGlobalPrompt:
     case IPC_CHANNELS.installScheduler:
+    case IPC_CHANNELS.listClientPermissions:
     case IPC_CHANNELS.listNotes:
     case IPC_CHANNELS.recent:
     case IPC_CHANNELS.ranking:
@@ -89,6 +92,14 @@ export function validateIpcRequest(channel: string, args: unknown, senderUrl: st
     case IPC_CHANNELS.pairSync:
       assertRemote(args);
       return;
+    case IPC_CHANNELS.setClientPermission: {
+      const change = args as Partial<PermissionChange> | null;
+      if (!change || typeof change.id !== "string" || !/^[a-z0-9][a-z0-9_.:-]{0,127}$/u.test(change.id) ||
+          !permissions.includes(change.permission as Permission) || typeof change.enabled !== "boolean") {
+        throw new Error("Invalid permission change");
+      }
+      return;
+    }
     case IPC_CHANNELS.search:
       if (typeof args !== "string" || args.length > 500 || args.includes("\0")) throw new Error("Invalid search query");
       return;

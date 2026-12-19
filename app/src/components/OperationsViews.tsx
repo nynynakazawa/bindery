@@ -7,6 +7,7 @@ import type { BinderySnapshot, CommandResult } from "../types";
 import { clientLabels, formatSyncState, syncAttentionCount } from "../lib/presentation";
 import type { NoteLocation } from "../lib/noteLinks";
 import { dateTime, LoadingRows, Panel, Problem, relativeTime, SyncIndicator, unavailable } from "./DashboardParts";
+import { ClientPermissionsView } from "./ClientPermissionsView";
 import { StatusDot } from "./StatusDot";
 
 type RunAction = (action: () => Promise<CommandResult | void>) => Promise<void>;
@@ -35,6 +36,7 @@ export function ConnectionsView({ snapshot, register, registerError, refresh, ru
     {registeredVaults.size > 1 && <div className="notice warning" role="status">{t("clients.mismatch")}</div>}
     {registerError && <Problem title={t("clients.registerError")} detail={registerError} retry={register} />}
     {clients?.error && <Problem title={t("overview.clientsError")} detail={clients.error} retry={refresh} />}
+    <ClientPermissionsView />
     {ids.map(([id, fallback]) => {
       const client = clients?.clients.find((entry) => entry.id === id);
       const processes = clients?.connections.filter((entry) => entry.client === id) ?? [];
