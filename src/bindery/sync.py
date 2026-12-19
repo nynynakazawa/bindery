@@ -16,7 +16,6 @@ import hmac
 import json
 import os
 import shutil
-import signal
 import re
 import shlex
 import socket
@@ -35,6 +34,7 @@ from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
+from . import platforms
 from .indexer import is_indexable, refresh_embeddings, index_path, reindex
 from .redact import contains_secret
 from .safeio import LockTimeout, atomic_write, file_lock
@@ -244,8 +244,13 @@ def validate_remote(value: str, *, allow_public_host: bool = False) -> Remote:
         display = f"ssh://{display_user}{host}{':' + str(port) if port else ''}{parsed.path}"
         return Remote(normalized, "ssh", host=host, display=display)
 
-    # scp syntax.  A colon is required, but a Windows drive is not an
-    # accepted remote on this Unix-oriented CLI.
+    # A drive-qualified path (C:\remotes\vault.git) also matches the scp
+    # pattern below with host "C". Git treats it as a local path on Windows,
+    # and so must this check, or a Windows user can only use file:// URLs.
+    if platforms.is_windows() and re.match(r"[A-Za-z]:[\\/]", raw):
+        return Remote(raw, "path", path=Path(raw), display=raw)
+
+    # scp syntax.  A colon is required.
     match = re.fullmatch(r"(?:(?P<user>[A-Za-z0-9._-]+)@)?(?P<host>[^:/\s]+):(?P<path>.+)", raw)
     if match:
         host = normalise_host(match.group("host"))
@@ -332,15 +337,14 @@ def _run_killing_group(command: list[str], *, input_data: bytes | None, env: dic
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         env=env,
-        start_new_session=True,
+        **platforms.process_group_options(),
     )
     try:
         stdout, stderr = process.communicate(input=input_data, timeout=timeout)
     except subprocess.TimeoutExpired:
-        try:
-            os.killpg(process.pid, signal.SIGKILL)
-        except (ProcessLookupError, PermissionError):
-            process.kill()
+        # os.killpg does not exist on Windows; the platform layer walks the
+        # process tree there instead of crashing the sync with AttributeError.
+        platforms.kill_process_tree(process)
         process.communicate()
         raise
     return subprocess.CompletedProcess(command, process.returncode, stdout, stderr)
@@ -555,7 +559,8 @@ def _state_key_store(state: dict, *, requested: str | None = None) -> str:
         return str(recorded)
     choice = _key_store_choice(requested)
     if choice == "auto":
-        return "keychain" if sys.platform == "darwin" else "file"
+        # Only macOS has a key store; Linux and Windows use the state-dir file.
+        return platforms.default_key_store()
     return choice
 
 
@@ -595,7 +600,8 @@ def store_key(config, state: dict, paths: SyncPaths, key: bytes, *, replace: boo
     else:
         selected = _key_store_choice(None)
     if selected == "auto":
-        if sys.platform != "darwin":
+        if platforms.default_key_store() == "file":
+            # Linux and Windows: the key is a file in the state directory.
             selected = "file"
         else:
             try:
@@ -1684,6 +1690,9 @@ def _status_from_state(config, state: dict | None = None, *, include_paths: bool
         "machine": state.get("machine"),
         "sync_id": state.get("sync_id"),
         "key_store": state.get("key_store"),
+        # Say plainly what protects the key: only macOS uses a key store;
+        # elsewhere it is a file next to the index.
+        "key_protection": platforms.key_store_description(state.get("key_store")),
         "last_success": state.get("last_success"),
         "last_attempt": state.get("last_attempt"),
         "git": state.get("git", "never"),
@@ -2272,38 +2281,31 @@ def pair(config, host: str, *, replace: bool = False, remote_vault: str | None =
         return SyncResult(1, status, message)
 
 
+def _scheduler_location(config) -> platforms.SchedulerLocation:
+    return platforms.scheduler_location(vault_key(config.vault), paths_for(config).root)
+
+
 def _scheduler_paths(config) -> tuple[str, int | None, Path, Path | None]:
-    key = vault_key(config.vault)
+    """Kind, interval, and the job's files (second is the systemd timer)."""
     raw_interval = _load_state(paths_for(config)).get("interval_seconds")
     interval = int(raw_interval or 300)
-    if sys.platform == "darwin":
-        path = Path.home() / "Library" / "LaunchAgents" / f"com.bindery.sync.{key}.plist"
-        return "macos", interval, path, None
-    service = Path.home() / ".config" / "systemd" / "user" / f"bindery-sync-{key}.service"
-    timer = service.with_suffix(".timer")
-    return "systemd", interval, service, timer
+    location = _scheduler_location(config)
+    files = location.files
+    return location.kind, interval, files[0], files[1] if len(files) > 1 else None
 
 
 def scheduler_status(config) -> tuple[str, int | None]:
-    kind, interval, first, second = _scheduler_paths(config)
-    if kind == "macos":
-        return ("installed", interval) if first.exists() else ("absent", None)
-    return ("installed", interval) if first.exists() and second and second.exists() else ("absent", None)
+    try:
+        kind, interval, first, second = _scheduler_paths(config)
+    except platforms.UnsupportedPlatform:
+        return ("unsupported", None)
+    files = [path for path in (first, second) if path is not None]
+    return ("installed", interval) if all(path.exists() for path in files) else ("absent", None)
 
 
 def _scheduler_command(config, *, hold_secrets: bool = False) -> list[str]:
-    # Do not resolve sys.executable: in a uv/pipx tool environment the venv's
-    # python is a symlink to a shared interpreter, and following it leaves the
-    # venv, so the job starts a Python that cannot import bindery. Prefer the
-    # console script installed beside it. Options belong after `sync`; the
-    # top-level parser does not accept --vault.
-    interpreter = Path(sys.executable).absolute()
-    beside = interpreter.parent / "bindery"
-    if beside.is_file():
-        program = [str(beside)]
-    else:
-        found = shutil.which("bindery")
-        program = [str(Path(found).absolute())] if found else [str(interpreter), "-m", "bindery"]
+    # Options belong after `sync`; the top-level parser does not accept --vault.
+    program = platforms.scheduler_program(Path(sys.executable), shutil.which)
     command = [*program, "sync", "--vault", str(config.vault), "--state-dir", str(config.state_dir)]
     if _hold_secrets(hold_secrets):
         command.append("--hold-secrets")
@@ -2311,15 +2313,14 @@ def _scheduler_command(config, *, hold_secrets: bool = False) -> list[str]:
 
 
 def _systemd_quote(value: str) -> str:
-    if any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
-        raise SyncError("scheduler paths must not contain newlines or control characters")
-    value = value.replace("$", "$$").replace("%", "%%")
-    if re.fullmatch(r"[A-Za-z0-9_./:+-]+", value):
-        return value
-    return '"' + value.replace("\\", "\\\\").replace('"', '\\"').replace(" ", "\\x20") + '"'
+    try:
+        return platforms.systemd_quote(value)
+    except ValueError as exc:
+        raise SyncError(str(exc)) from exc
 
 
-def _run_scheduler_command(command: list[str]) -> None:
+def _run_scheduler_command(command: list[str] | tuple[str, ...]) -> None:
+    command = list(command)
     result = subprocess.run(command, check=False, capture_output=True, timeout=15)
     if result.returncode:
         detail = result.stderr.decode("utf-8", "replace") if isinstance(result.stderr, bytes) else result.stderr
@@ -2333,41 +2334,29 @@ def install_scheduler(config, interval: int = 300, *, write: bool = False, emit:
     try:
         if interval <= 0:
             raise SyncError("interval must be positive")
-        kind, _old, first, second = _scheduler_paths(config)
+        location = _scheduler_location(config)
         arguments = _scheduler_command(config, hold_secrets=hold_secrets)
-        command = " ".join(_systemd_quote(v) for v in arguments)
-        if kind == "macos":
-            import plistlib
-            label = first.stem
-            plist = {"Label": label, "ProgramArguments": arguments, "StartInterval": interval, "RunAtLoad": True, "StandardOutPath": str(paths.root / "scheduler.log"), "StandardErrorPath": str(paths.root / "scheduler.log")}
-            rendered = plistlib.dumps(plist).decode("utf-8")
-        else:
-            rendered = f"[Unit]\nDescription=Bindery encrypted sync\n\n[Service]\nType=oneshot\nExecStart={command}\n"
-            timer = f"[Unit]\nDescription=Bindery encrypted sync timer\n\n[Timer]\nOnBootSec={interval}s\nOnUnitActiveSec={interval}s\nPersistent=true\n\n[Install]\nWantedBy=timers.target\n"
+        try:
+            job = platforms.scheduler_job(location, arguments, interval, paths.root / "scheduler.log")
+        except ValueError as exc:
+            raise SyncError(str(exc)) from exc
         if not write:
             if emit:
-                print(rendered, end="")
-            if kind == "systemd" and emit:
-                print(timer, end="")
+                print(job.preview, end="")
             return SyncResult(0, _status_from_state(config, state), "would install scheduler")
         paths.root.mkdir(parents=True, exist_ok=True)
-        if kind == "macos":
-            atomic_write(first, rendered)
-            # bootstrap refuses a label that is already loaded (error 5) and
-            # launchd keeps running the old definition, so unload it first.
-            # A missing job is the normal first-install case, not an error.
-            subprocess.run(["launchctl", "bootout", f"gui/{os.getuid()}/{label}"],
-                           check=False, capture_output=True, timeout=15)
-            _run_scheduler_command(["launchctl", "bootstrap", f"gui/{os.getuid()}", str(first)])
-        else:
-            assert second is not None
-            atomic_write(first, rendered)
-            atomic_write(second, timer)
-            _run_scheduler_command(["systemctl", "--user", "daemon-reload"])
-            _run_scheduler_command(["systemctl", "--user", "enable", "--now", second.name])
+        for path, content in zip(location.files, job.contents):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            atomic_write(path, content)
+        for command in job.prepare:
+            subprocess.run(list(command), check=False, capture_output=True, timeout=15)
+        for command in job.install:
+            _run_scheduler_command(command)
         state.update({"interval_seconds": interval, "scheduler": "installed"})
         _save_state(paths, state)
         return SyncResult(0, _status_from_state(config, state), "scheduler installed")
+    except platforms.UnsupportedPlatform as exc:
+        return SyncResult(2, _status_from_state(config), _short_error(exc))
     except (OSError, SyncError, subprocess.SubprocessError) as exc:
         return SyncResult(1, _status_from_state(config), _short_error(exc))
 
@@ -2376,25 +2365,24 @@ def uninstall_scheduler(config, *, write: bool = False, emit: bool = True) -> Sy
     paths = paths_for(config)
     state = _load_state(paths)
     try:
-        kind, _interval, first, second = _scheduler_paths(config)
+        location = _scheduler_location(config)
         if not write:
             if emit:
-                print(f"would remove {first}")
-            if second and emit:
-                print(f"would remove {second}")
+                for path in location.files:
+                    print(f"would remove {path}")
             return SyncResult(0, _status_from_state(config, state), "would uninstall scheduler")
-        if kind == "macos":
-            _run_scheduler_command(["launchctl", "bootout", f"gui/{os.getuid()}/{first.stem}"])
-        else:
-            assert second is not None
-            _run_scheduler_command(["systemctl", "--user", "disable", "--now", second.name])
-        first.unlink(missing_ok=True)
-        if second:
-            second.unlink(missing_ok=True)
+        # The uninstall commands need no rendered job, only its name.
+        job = platforms.scheduler_job(location, ["bindery"], 300, paths.root / "scheduler.log")
+        for command in job.uninstall:
+            _run_scheduler_command(command)
+        for path in location.files:
+            path.unlink(missing_ok=True)
         state.update({"scheduler": "absent", "interval_seconds": None})
         _save_state(paths, state)
         return SyncResult(0, _status_from_state(config, state), "scheduler uninstalled")
-    except (OSError, subprocess.SubprocessError) as exc:
+    except platforms.UnsupportedPlatform as exc:
+        return SyncResult(2, _status_from_state(config), _short_error(exc))
+    except (OSError, SyncError, subprocess.SubprocessError) as exc:
         return SyncResult(1, _status_from_state(config), _short_error(exc))
 
 
