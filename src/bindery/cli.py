@@ -115,7 +115,7 @@ def _vault_is_configured(args: argparse.Namespace) -> bool:
 def _config_from(args: argparse.Namespace) -> Config:
     command = getattr(args, "command", None)
     uses_registered_vault = (
-        command in {"status", "sync", "clients", "notes", "read", "recent", "ranking"}
+        command in {"status", "sync", "daemon", "hook", "clients", "notes", "read", "recent", "ranking"}
         or (command == "search" and getattr(args, "json", False))
     )
     if uses_registered_vault and not _vault_is_configured(args):
@@ -620,7 +620,7 @@ def cmd_sync(args: argparse.Namespace) -> int:
         json_output = getattr(args, "json", False)
         result = sync.install_scheduler(
             config, args.interval, write=args.write, emit=not json_output,
-            hold_secrets=hold_secrets,
+            hold_secrets=hold_secrets, mode=getattr(args, "mode", "timer"),
         )
         return _sync_result_output(result, json_output=json_output)
     if action == "uninstall":
@@ -636,6 +636,8 @@ def cmd_sync(args: argparse.Namespace) -> int:
             hold_secrets=hold_secrets,
         )
         return _sync_result_output(result, json_output=getattr(args, "json", False))
+    if getattr(args, "now", False):
+        return _sync_now(config, args, hold_secrets=hold_secrets)
     result = sync.run_sync(
         config,
         allow_public_host=getattr(args, "allow_public_host", False),
@@ -644,6 +646,87 @@ def cmd_sync(args: argparse.Namespace) -> int:
         hold_secrets=hold_secrets,
     )
     return _sync_result_output(result, json_output=getattr(args, "json", False))
+
+
+def _sync_now(config: Config, args: argparse.Namespace, *, hold_secrets: bool) -> int:
+    """`sync --now` (§5): ask the daemon and return at once, or sync here.
+
+    ``--quiet`` is for agent Stop hooks. It prints nothing and always exits 0:
+    a hook that fails can stop the agent from finishing its turn, and a sync
+    problem is reported by `sync status` and the daemon, not by the agent.
+    """
+    from . import daemon, sync
+
+    json_output = getattr(args, "json", False)
+    quiet = getattr(args, "quiet", False)
+    timeout = max(1.0, float(getattr(args, "timeout", None) or 120.0))
+    if daemon.is_running(config):
+        request_id = daemon.request_sync(config)
+        if not getattr(args, "wait", False):
+            if json_output and not quiet:
+                print(json.dumps({"exit_code": 0, "requested": True, "request_id": request_id,
+                                  "status": sync.sync_status(config)}, ensure_ascii=False))
+            elif not quiet:
+                print("sync requested from the running daemon", file=sys.stderr)
+            return 0
+        code = daemon.wait_for_request(config, request_id, timeout)
+        if code is None:
+            if not quiet:
+                message = f"the daemon did not finish the sync within {int(timeout)}s"
+                payload = {"ok": False, "error": "timeout", "message": message, "exit_code": 1,
+                           "status": sync.sync_status(config, include_paths=json_output)}
+                print(json.dumps(payload, ensure_ascii=False) if json_output else message,
+                      file=sys.stdout if json_output else sys.stderr)
+            return 0 if quiet else 1
+        if json_output and not quiet:
+            print(json.dumps({"exit_code": code, "requested": True, "request_id": request_id,
+                              "status": sync.sync_status(config, include_paths=True)}, ensure_ascii=False))
+        return 0 if quiet else code
+    result = sync.run_sync(
+        config,
+        allow_public_host=getattr(args, "allow_public_host", False),
+        key_store=getattr(args, "key_store", None),
+        include_paths=json_output,
+        hold_secrets=hold_secrets,
+        lock_timeout=30.0,
+    )
+    if quiet:
+        return 0
+    return _sync_result_output(result, json_output=json_output)
+
+
+def cmd_hook(args: argparse.Namespace) -> int:
+    """Agent Stop hook: `sync --now --quiet` for the named client.
+
+    A separate command because hooks append their own arguments - Codex's
+    ``notify`` passes the turn's JSON as the last argument, which `sync`
+    would reject. Everything after the client name is ignored, stdin is not
+    read, and the exit status is always 0 so a hook can never keep an agent
+    from finishing its turn.
+    """
+    try:
+        if args.client:
+            os.environ["BINDERY_CLIENT"] = args.client
+        config = _config_from(args)
+        hook_args = argparse.Namespace(json=False, quiet=True, wait=False, timeout=None,
+                                       allow_public_host=False, key_store=None)
+        _sync_now(config, hook_args, hold_secrets=False)
+    except Exception as exc:  # pragma: no cover - a hook must never fail the agent
+        print(f"bindery hook: {exc.__class__.__name__}", file=sys.stderr)
+    return 0
+
+
+def cmd_daemon(args: argparse.Namespace) -> int:
+    from . import daemon
+
+    config = _config_from(args)
+    return daemon.main(
+        config,
+        json_output=getattr(args, "json", False),
+        exit_on_stdin_eof=getattr(args, "exit_on_stdin_eof", False),
+        hold_secrets=getattr(args, "hold_secrets", False),
+        watcher=getattr(args, "watcher", "auto"),
+    )
 
 
 def cmd_review(args: argparse.Namespace) -> int:
@@ -1660,6 +1743,12 @@ def build_parser() -> argparse.ArgumentParser:
         parser.add_argument("--key-store", choices=("auto", "keychain", "file"), default=argparse.SUPPRESS,
                             help="Store the sync key in auto-selected Keychain/file storage.")
 
+    p_sync.add_argument("--now", action="store_true",
+                        help="Sync now: ask the running daemon and return at once, or sync here if none runs.")
+    p_sync.add_argument("--wait", action="store_true", help="With --now, wait for the daemon's sync to finish.")
+    p_sync.add_argument("--timeout", type=float, default=120.0, help="With --now --wait, seconds to wait.")
+    p_sync.add_argument("--quiet", action="store_true",
+                        help="With --now, print nothing and always exit 0 (for agent Stop hooks).")
     p_sync.set_defaults(func=cmd_sync, sync_action="run")
     p_sync_status = sync_sub.add_parser("status", help="Show encrypted sync state.")
     _sync_common(p_sync_status)
@@ -1709,6 +1798,9 @@ def build_parser() -> argparse.ArgumentParser:
     _sync_common(p_install_sync)
     _sync_hold_option(p_install_sync, help_text="Hold suspected secrets in scheduled runs.")
     p_install_sync.add_argument("--interval", type=int, default=300)
+    p_install_sync.add_argument("--mode", choices=("timer", "daemon"), default="timer",
+                                help="timer: run `sync` periodically (default). daemon: start `bindery daemon` "
+                                     "at login and restart it if it fails. Installing one removes the other.")
     p_install_sync.add_argument("--write", action="store_true")
     p_install_sync.add_argument("--json", action="store_true")
     p_install_sync.set_defaults(func=cmd_sync, sync_action="install")
@@ -1718,6 +1810,26 @@ def build_parser() -> argparse.ArgumentParser:
     p_uninstall_sync.add_argument("--write", action="store_true")
     p_uninstall_sync.add_argument("--json", action="store_true")
     p_uninstall_sync.set_defaults(func=cmd_sync, sync_action="uninstall")
+
+    p_hook = sub.add_parser("hook", help="Agent Stop hook: request a sync and exit 0 (see templates/hooks).")
+    _add_common(p_hook, suppress_defaults=True)
+    p_hook.add_argument("client", nargs="?", default="",
+                        help="Client id recorded with the request (claude, codex, ...).")
+    p_hook.add_argument("payload", nargs=argparse.REMAINDER, help=argparse.SUPPRESS)
+    p_hook.set_defaults(func=cmd_hook)
+
+    p_daemon = sub.add_parser("daemon", help="Keep the vault in sync in the foreground (watch, poll, sync).")
+    _add_common(p_daemon, suppress_defaults=True)
+    _add_project(p_daemon, suppress_defaults=True)
+    p_daemon.add_argument("--json", action="store_true",
+                          help="Write one JSON event per line to stdout and stop when stdin closes.")
+    p_daemon.add_argument("--exit-on-stdin-eof", action="store_true",
+                          help="Stop when stdin closes, without --json.")
+    p_daemon.add_argument("--hold-secrets", action="store_true",
+                          help="Hold local changes that contain suspected secrets.")
+    p_daemon.add_argument("--watcher", choices=("auto", "native", "polling"), default="auto",
+                          help=argparse.SUPPRESS)
+    p_daemon.set_defaults(func=cmd_daemon)
 
     p_rekey = sync_sub.add_parser("rekey", help="Replace the encryption root (explicit and destructive).")
     _sync_common(p_rekey)
