@@ -459,7 +459,10 @@ allowed` になった場合だけ state ディレクトリ内の `0600` ファ�
 `--key-store keychain` と `--key-store file` で保管先を固定できます。実際に使った保管先は
 同期状態と status の `key_store` に記録しますが、鍵そのものは state JSON に書きません。
 `sync pair --remote-key-store` で相手機の保管先も指定できます。scheduler や SSH セッションから
-実行しても、state に記録した保管先を使います。
+実行しても、state に記録した保管先を使います。Keychain を使うのは macOS だけです。Linux と Windows
+では `auto` でも state ディレクトリ内のファイルに保管します。Windows では `0600` が効かないため、
+ファイルはユーザープロファイルのアクセス制御（既定で本人と管理者のみ）で守られます。
+`sync status --json` の `key_protection` に、実際に鍵を守っているものを表示します。
 
 file 保管は平文 Vault と同じ端末上にあります。守る対象は変わりません。リモートとそのバックアップ
 を暗号化して守ります。端末のバックアップに state ディレクトリが含まれると鍵も入るため、バックアップ
@@ -480,6 +483,15 @@ AES-GCM の認証失敗、世代の巻き戻し、履歴の断絶、安全でな
 リモートの manifest に、現在の境界の外になったパスが残っていれば、パスを表示して同期を止めます。
 全端末へ削除を伝えてよいことを確認してから手動で追跡を外します。Bindery は黙って追跡を外しません。
 
+macOS、Linux、Windows の間でそろえるため、リモートに載せる形を1つに決めています。Markdown の改行は
+LF として比較・送信します。Windows のエディタが CRLF で保存しても変更にも衝突にもならず、手元の
+ファイルは書き換えません。同期が書くファイルは LF です。NFC でないファイル名（古い HFS+ から
+コピーしたものなど）は、同じ NFC 名のファイルがなければ NFC に改名して `normalized_paths` に
+記録し、あれば両方の名前を示して停止します。大文字小文字だけが違う2つのパスも停止します。
+`a:b.md` や `con.md` のように Windows で作れない名前は `unportable_paths` に表示します。Windows の
+端末はそのファイルを書きも削除もせず、共有の manifest に残します。POSIX でファイル名に `\` を含む
+ものは同期せず `skipped_paths` に表示します。
+
 この方式が守るのは、リモートや通信経路から見たノート本文とパス名です。平文 Vault と鍵を持つ
 端末そのものが侵害された場合は守れません。Git からはコミット数と順序、ファイル数、暗号文の
 サイズ、更新頻度が分かります。秘密検出は正規表現なので、短い値や未知の形式を見逃すことがあります。
@@ -493,7 +505,9 @@ AES-GCM の認証失敗、世代の巻き戻し、履歴の断絶、安全でな
 最大3回走査します。暗号化回数は鍵 ID ごとに実際の暗号化だけを数えます。
 
 スケジューラは opt-in で、既定はドライランです。`sync install --write` は macOS ではユーザーの
-LaunchAgent、Linux では systemd user service と timer を作ります。定期実行で保留を有効にするには、
+LaunchAgent、Linux では systemd user service と timer、Windows ではタスクスケジューラの
+`Bindery\Sync-<key>` タスク（ログオン中のみ、`pythonw.exe` で窓を出さずに実行）を作ります。
+Windows のタスクは `%` を含むパスを展開してしまうため、そのようなパスでは登録を拒否します。定期実行で保留を有効にするには、
 `sync install --write --hold-secrets` を実行するか、登録時に `BINDERY_SYNC_HOLD_SECRETS=1` を設定します。
 鍵を交換する `sync rekey --write` は、新しい鍵を作る前に fetch し、通常の同期（統合、適用、push）を
 完了します。

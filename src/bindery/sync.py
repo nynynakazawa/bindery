@@ -16,7 +16,6 @@ import hmac
 import json
 import os
 import shutil
-import signal
 import re
 import shlex
 import socket
@@ -35,6 +34,7 @@ from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
+from . import platforms, portable
 from .indexer import is_indexable, refresh_embeddings, index_path, reindex
 from .redact import contains_secret
 from .safeio import LockTimeout, atomic_write, file_lock
@@ -244,8 +244,13 @@ def validate_remote(value: str, *, allow_public_host: bool = False) -> Remote:
         display = f"ssh://{display_user}{host}{':' + str(port) if port else ''}{parsed.path}"
         return Remote(normalized, "ssh", host=host, display=display)
 
-    # scp syntax.  A colon is required, but a Windows drive is not an
-    # accepted remote on this Unix-oriented CLI.
+    # A drive-qualified path (C:\remotes\vault.git) also matches the scp
+    # pattern below with host "C". Git treats it as a local path on Windows,
+    # and so must this check, or a Windows user can only use file:// URLs.
+    if platforms.is_windows() and re.match(r"[A-Za-z]:[\\/]", raw):
+        return Remote(raw, "path", path=Path(raw), display=raw)
+
+    # scp syntax.  A colon is required.
     match = re.fullmatch(r"(?:(?P<user>[A-Za-z0-9._-]+)@)?(?P<host>[^:/\s]+):(?P<path>.+)", raw)
     if match:
         host = normalise_host(match.group("host"))
@@ -332,15 +337,14 @@ def _run_killing_group(command: list[str], *, input_data: bytes | None, env: dic
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         env=env,
-        start_new_session=True,
+        **platforms.process_group_options(),
     )
     try:
         stdout, stderr = process.communicate(input=input_data, timeout=timeout)
     except subprocess.TimeoutExpired:
-        try:
-            os.killpg(process.pid, signal.SIGKILL)
-        except (ProcessLookupError, PermissionError):
-            process.kill()
+        # os.killpg does not exist on Windows; the platform layer walks the
+        # process tree there instead of crashing the sync with AttributeError.
+        platforms.kill_process_tree(process)
         process.communicate()
         raise
     return subprocess.CompletedProcess(command, process.returncode, stdout, stderr)
@@ -555,7 +559,8 @@ def _state_key_store(state: dict, *, requested: str | None = None) -> str:
         return str(recorded)
     choice = _key_store_choice(requested)
     if choice == "auto":
-        return "keychain" if sys.platform == "darwin" else "file"
+        # Only macOS has a key store; Linux and Windows use the state-dir file.
+        return platforms.default_key_store()
     return choice
 
 
@@ -595,7 +600,8 @@ def store_key(config, state: dict, paths: SyncPaths, key: bytes, *, replace: boo
     else:
         selected = _key_store_choice(None)
     if selected == "auto":
-        if sys.platform != "darwin":
+        if platforms.default_key_store() == "file":
+            # Linux and Windows: the key is a file in the state directory.
             selected = "file"
         else:
             try:
@@ -723,12 +729,68 @@ def _safe_rel(rel: str) -> str:
     return rel
 
 
+def _unwritable_here(rel: str) -> bool:
+    """True for a shared path this machine cannot represent on disk."""
+    return platforms.is_windows() and portable.windows_name_problem(rel) is not None
+
+
+def _unportable_paths(*path_sets) -> list[str]:
+    """Paths some peer could not write, for status: rename before adding Windows."""
+    return sorted({
+        rel for paths in path_sets for rel in paths
+        if rel != ".bindery-sync/machines.json" and portable.windows_name_problem(rel) is not None
+    })
+
+
 def _hold_secrets(requested: bool = False) -> bool:
     return requested or os.environ.get("BINDERY_SYNC_HOLD_SECRETS") == "1"
 
 
-def _scan_vault(config) -> tuple[dict[str, dict], list[str], list[str]]:
-    """Return manifest, detected secret paths, and unreadable Markdown paths."""
+def _vault_bytes(path: Path) -> bytes:
+    """Read a vault file in its canonical form (LF line endings in Markdown).
+
+    Every hash sync compares against a vault file must come through here.
+    Mixing raw and canonical hashes would make a CRLF note look changed on
+    every run and turn each apply into a PlanChanged retry loop.
+    """
+    return portable.canonical_bytes(path.name, path.read_bytes())
+
+
+def _vault_rel(vault: Path, real: Path) -> str | None:
+    """The canonical vault path for ``real``, or None if it cannot be synced.
+
+    A name that is not NFC is accepted under its NFC spelling only when that
+    spelling reaches the same file (APFS and HFS+ ignore the difference).
+    Otherwise ``_normalize_unicode_names`` must rename it first; seeing one
+    here means it could not, and guessing would lose one of two files.
+    """
+    relative = real.relative_to(vault)
+    if not platforms.is_windows() and any(portable.has_backslash(part) for part in relative.parts):
+        # Bindery treats "\\" as a separator, so this file would be read
+        # from a path that does not exist. It has never been syncable.
+        return None
+    raw = relative.as_posix()
+    canonical = portable.nfc(raw)
+    if canonical != raw:
+        twin = vault / canonical
+        try:
+            same = twin.exists() and os.path.samefile(twin, real)
+        except OSError:
+            same = False
+        if not same:
+            if twin.exists():
+                raise SyncBlocked(f"two files differ only in Unicode normalization: {raw!r}, {canonical!r}")
+            raise SyncBlocked(f"vault path is not NFC-normalized: {raw!r}")
+    return _safe_rel(canonical)
+
+
+def _scan_vault(config, *, skipped: list[str] | None = None) -> tuple[dict[str, dict], list[str], list[str]]:
+    """Return manifest, detected secret paths, and unreadable Markdown paths.
+
+    Files that can never be synced (a backslash in a POSIX name) are left
+    out of the manifest and, when ``skipped`` is given, appended to it so
+    the caller can report them instead of dropping them silently.
+    """
     manifest: dict[str, dict] = {}
     secret_paths: list[str] = []
     unreadable: list[str] = []
@@ -743,11 +805,17 @@ def _scan_vault(config) -> tuple[dict[str, dict], list[str], list[str]]:
             real.relative_to(vault)
         except ValueError:
             continue
-        rel = _safe_rel(str(real.relative_to(vault)))
+        if _boundary_excluded(real.relative_to(vault).as_posix(), config):
+            continue
+        rel = _vault_rel(vault, real)
+        if rel is None:
+            if skipped is not None:
+                skipped.append(real.relative_to(vault).as_posix())
+            continue
         if _boundary_excluded(rel, config):
             continue
         try:
-            data = real.read_bytes()
+            data = _vault_bytes(real)
         except OSError:
             continue
         if rel.lower().endswith(".md"):
@@ -760,6 +828,43 @@ def _scan_vault(config) -> tuple[dict[str, dict], list[str], list[str]]:
                 secret_paths.append(rel)
         manifest[rel] = {"sha256": _sha256(data), "size": len(data), "machine": machine_label(config)}
     return manifest, secret_paths, unreadable
+
+
+def _normalize_unicode_names(config) -> list[str]:
+    """Rename syncable files whose names are not NFC; return the new paths.
+
+    A file copied from an old HFS+ volume, or created by a tool that writes
+    decomposed names, has an NFD name on ext4 and NTFS. Peers publish NFC,
+    so leaving it would make the same note two different paths. Renaming is
+    safe only when no file already has the NFC name; when one does, the scan
+    blocks and names both instead of choosing. Directories are not renamed,
+    because that would move files outside the sync boundary too.
+    Caller holds the vault lock.
+    """
+    renamed: list[str] = []
+    vault = config.vault.resolve()
+    if not vault.exists():
+        return renamed
+    for path in sorted(vault.rglob("*")):
+        if path.is_dir() or path.is_symlink():
+            continue
+        name = path.name
+        canonical_name = portable.nfc(name)
+        if canonical_name == name:
+            continue
+        target = path.with_name(canonical_name)
+        try:
+            rel = portable.nfc(path.relative_to(vault).as_posix())
+        except ValueError:
+            continue
+        if _boundary_excluded(rel, config) or target.exists() or target.is_symlink():
+            # An existing target is either the same file (a normalization-
+            # insensitive filesystem, nothing to do) or a genuine collision,
+            # which the scan reports.
+            continue
+        os.rename(path, target)
+        renamed.append(rel)
+    return renamed
 
 
 def _machines_path(config) -> Path:
@@ -964,7 +1069,7 @@ def _reserve_plan_version(config, plan: SyncPlan, path: str, data: bytes, templa
     if target.exists() and not target.is_file():
         raise SyncBlocked(f"conflict copy is not a regular file: {path}")
     if current_sha and current_sha != data_sha:
-        current_data = target.read_bytes()
+        current_data = _vault_bytes(target)
         current_entry = _conflict_entry(current_data)
         nested = _conflict_path(path, current_sha)
         _reserve_plan_version(config, plan, nested, current_data, current_entry, source="local", seen=seen)
@@ -1013,7 +1118,7 @@ def _plan_claimed_conflict_copy(config, plan: SyncPlan, path: str, claim_data: b
 def _plan(config, paths: SyncPaths, master: bytes, sync_id: str, base_doc: dict, local_files: dict,
           remote_doc: dict | None, remote_commit: str | None, held: set[str]) -> SyncPlan:
     base_files = _manifest_files(base_doc)
-    remote_files = _manifest_files(remote_doc or {})
+    remote_files = dict(_manifest_files(remote_doc or {}))
     plan = SyncPlan()
     all_paths = sorted(set(base_files) | set(local_files) | set(remote_files))
     local_content: dict[str, bytes | None] = {}
@@ -1021,7 +1126,7 @@ def _plan(config, paths: SyncPaths, master: bytes, sync_id: str, base_doc: dict,
     conflict_claims: dict[str, tuple[bytes, dict, str]] = {}
     for rel in all_paths:
         if rel in local_files:
-            local_content[rel] = (config.vault / rel).read_bytes()
+            local_content[rel] = _vault_bytes(config.vault / rel)
         if rel in remote_files:
             remote_content[rel] = _content_for_entry(paths, master, sync_id, remote_files[rel], commit=remote_commit)
             if rel.lower().endswith(".md") and remote_content[rel] is not None:
@@ -1030,6 +1135,14 @@ def _plan(config, paths: SyncPaths, master: bytes, sync_id: str, base_doc: dict,
                         plan.remote_secret_paths.append(rel)
                 except UnicodeDecodeError:
                     pass
+            canonical = portable.canonical_bytes(rel, remote_content[rel]) if remote_content[rel] is not None else None
+            if canonical is not None and canonical != remote_content[rel]:
+                # A peer from before line-ending normalization published CRLF.
+                # Compare and apply its canonical form, so the note neither
+                # conflicts with an identical LF copy nor is written as CRLF;
+                # the next commit republishes it as LF.
+                remote_content[rel] = canonical
+                remote_files[rel] = {**remote_files[rel], "sha256": _sha256(canonical), "size": len(canonical)}
 
     # Collect claims before walking ``all_paths``.  Generated conflict names
     # sort before their primary path (``note.conflict-...`` comes before
@@ -1058,10 +1171,12 @@ def _plan(config, paths: SyncPaths, master: bytes, sync_id: str, base_doc: dict,
         conflict_claims[conflict] = (loser_data, dict(loser), "remote" if loser is remote else "local")
 
     for rel in all_paths:
-        if rel != ".bindery-sync/machines.json" and _boundary_excluded(rel, config):
+        if rel != ".bindery-sync/machines.json" and (_boundary_excluded(rel, config) or _unwritable_here(rel)):
             # A path excluded on this machine is neither deleted locally nor
             # silently removed from the shared manifest. The boundary is a
-            # read/write filter, not a deletion command.
+            # read/write filter, not a deletion command. A name Windows
+            # cannot hold is treated the same way on Windows: dropping it
+            # would publish a deletion to every other machine.
             preserved = remote_files.get(rel) or base_files.get(rel)
             if preserved:
                 plan.publish[rel] = dict(preserved)
@@ -1121,7 +1236,7 @@ def _plan(config, paths: SyncPaths, master: bytes, sync_id: str, base_doc: dict,
             chosen, content = local, local_content[rel]
             plan.publish[rel] = dict(chosen)
             plan.base_after[rel] = dict(chosen)
-            if (config.vault / rel).exists() and _sha256((config.vault / rel).read_bytes()) != chosen["sha256"]:
+            if (config.vault / rel).exists() and _current_sha(config.vault / rel) != chosen["sha256"]:
                 plan.items.append(PlanItem(rel, content, chosen.get("sha256")))
             continue
         if local_changed and remote_changed and local and remote:
@@ -1193,7 +1308,7 @@ def _plan(config, paths: SyncPaths, master: bytes, sync_id: str, base_doc: dict,
             plan.publish[rel] = dict(local)
             plan.base_after[rel] = dict(local)
         elif base is not None:
-            plan.items.append(PlanItem(rel, None, (config.vault / rel).exists() and _sha256((config.vault / rel).read_bytes()) or None, delete=True, source="remote"))
+            plan.items.append(PlanItem(rel, None, _current_sha(config.vault / rel), delete=True, source="remote"))
             plan.base_after.pop(rel, None)
 
     _validate_plan_paths(config, plan, all_paths)
@@ -1204,7 +1319,7 @@ def _current_sha(path: Path) -> str | None:
     if not path.exists():
         return None
     try:
-        return _sha256(path.read_bytes())
+        return _sha256(_vault_bytes(path))
     except OSError:
         return None
 
@@ -1214,15 +1329,19 @@ def _validate_plan_paths(config, plan: SyncPlan, all_paths: set[str]) -> None:
     vault = config.vault.resolve()
     destinations = set(plan.publish) | {item.path for item in plan.items}
     normalized: dict[str, str] = {}
-    for rel in set(all_paths) | destinations:
+    for rel in sorted(set(all_paths) | destinations):
         safe = _safe_rel(rel)
-        key = safe.casefold()
+        key = portable.case_key(safe)
         other = normalized.get(key)
         if other is not None:
+            # macOS and Windows would write both names to one file. Which one
+            # survives is a human decision, so stop before writing either.
             raise SyncBlocked(f"case-insensitive path collision: {other}, {safe}")
         normalized[key] = safe
 
-    safe_destinations = sorted({_safe_rel(rel) for rel in destinations})
+    # On Windows a name such as "a:b.md" is not even a path inside the vault
+    # ("a:" is a drive), so it must never be joined to the vault path.
+    safe_destinations = sorted({_safe_rel(rel) for rel in destinations if not _unwritable_here(rel)})
     destination_set = set(safe_destinations)
     for safe in safe_destinations:
         target = config.vault / safe
@@ -1436,8 +1555,8 @@ def _write_encrypted_tree(paths: SyncPaths, config, master: bytes, sync_id: str,
         entry["object"] = obj
         data: bytes | None = None
         target = config.vault / rel
-        if target.exists() and not target.is_symlink():
-            candidate = target.read_bytes()
+        if not _unwritable_here(rel) and target.exists() and not target.is_symlink():
+            candidate = _vault_bytes(target)
             if _sha256(candidate) == entry["sha256"]:
                 data = candidate
         object_path = objects / f"{obj}.enc"
@@ -1684,6 +1803,9 @@ def _status_from_state(config, state: dict | None = None, *, include_paths: bool
         "machine": state.get("machine"),
         "sync_id": state.get("sync_id"),
         "key_store": state.get("key_store"),
+        # Say plainly what protects the key: only macOS uses a key store;
+        # elsewhere it is a file next to the index.
+        "key_protection": platforms.key_store_description(state.get("key_store")),
         "last_success": state.get("last_success"),
         "last_attempt": state.get("last_attempt"),
         "git": state.get("git", "never"),
@@ -1698,6 +1820,13 @@ def _status_from_state(config, state: dict | None = None, *, include_paths: bool
         "scheduler": scheduler[0],
         "interval_seconds": scheduler[1],
         "peers": sorted(set(str(p) for p in state.get("peers", []) if p)),
+        # Like remote_secret_paths, these are always listed: they come from
+        # the state file, not from walking the vault, and stay short.
+        "unportable_paths": _safe_state_paths(state.get("unportable_paths")),
+        "unportable_count": len(_safe_state_paths(state.get("unportable_paths"))),
+        "normalized_paths": _safe_state_paths(state.get("normalized_paths")),
+        "skipped_paths": _skipped_state_paths(state.get("skipped_paths")),
+        "skipped_count": len(_skipped_state_paths(state.get("skipped_paths"))),
         "error": state.get("last_error") or state.get("blocked_reason"),
     }
     if include_paths:
@@ -1722,6 +1851,14 @@ def _safe_state_paths(value: object) -> list[str]:
             except SyncBlocked:
                 continue
     return sorted(paths)
+
+
+def _skipped_state_paths(value: object) -> list[str]:
+    # These names are by definition not valid vault paths, so _safe_rel
+    # cannot vet them; only keep printable strings for display.
+    if not isinstance(value, list):
+        return []
+    return sorted({p for p in value if isinstance(p, str) and p and p.isprintable()})
 
 
 def _existing_secret_paths(vault: Path, value: object) -> list[str]:
@@ -1852,6 +1989,8 @@ def run_sync(config, *, allow_public_host: bool = False, key_store: str | None =
         with vault_lock(config):
             _register_machine(config, label, write=True)
         with sync_lock(config):
+            with vault_lock(config):
+                normalized_names = _normalize_unicode_names(config)
             # Another run can finish while this process waits for the lock.
             state = _load_state(paths)
             state["last_attempt"] = attempted_at
@@ -1998,7 +2137,8 @@ def run_sync(config, *, allow_public_host: bool = False, key_store: str | None =
                 else:
                     written = []
                 # The applied vault is now the source of the next manifest.
-                final_files, final_secrets, final_unreadable = _scan_vault(config)
+                skipped_paths: list[str] = []
+                final_files, final_secrets, final_unreadable = _scan_vault(config, skipped=skipped_paths)
                 if plan.items:
                     _remember_remote_writes(paths, state, transaction, final_files, written=written)
                 if final_unreadable:
@@ -2018,6 +2158,10 @@ def run_sync(config, *, allow_public_host: bool = False, key_store: str | None =
                     old = remote_files.get(rel) if rel in plan.remote_secret_paths else base_files.get(rel)
                     if old:
                         publish_files[rel] = dict(old)
+                for rel, entry in remote_files.items():
+                    if _unwritable_here(rel) and rel not in publish_files:
+                        # Not on this disk, but still shared: republish as-is.
+                        publish_files[rel] = dict(entry)
                 local_head = _git_head(paths)
                 previous_hash = str(remote_hash or state.get("accepted_manifest") or "") or None
                 transport_same = {
@@ -2090,6 +2234,9 @@ def run_sync(config, *, allow_public_host: bool = False, key_store: str | None =
                     "base_commit": commit,
                     "held_secrets": sorted(local_held),
                     "secret_paths": sorted(final_secrets),
+                    "unportable_paths": _unportable_paths(committed_files),
+                    "normalized_paths": sorted(normalized_names),
+                    "skipped_paths": sorted(skipped_paths),
                 })
                 _save_state(paths, state)
 
@@ -2272,38 +2419,31 @@ def pair(config, host: str, *, replace: bool = False, remote_vault: str | None =
         return SyncResult(1, status, message)
 
 
+def _scheduler_location(config) -> platforms.SchedulerLocation:
+    return platforms.scheduler_location(vault_key(config.vault), paths_for(config).root)
+
+
 def _scheduler_paths(config) -> tuple[str, int | None, Path, Path | None]:
-    key = vault_key(config.vault)
+    """Kind, interval, and the job's files (second is the systemd timer)."""
     raw_interval = _load_state(paths_for(config)).get("interval_seconds")
     interval = int(raw_interval or 300)
-    if sys.platform == "darwin":
-        path = Path.home() / "Library" / "LaunchAgents" / f"com.bindery.sync.{key}.plist"
-        return "macos", interval, path, None
-    service = Path.home() / ".config" / "systemd" / "user" / f"bindery-sync-{key}.service"
-    timer = service.with_suffix(".timer")
-    return "systemd", interval, service, timer
+    location = _scheduler_location(config)
+    files = location.files
+    return location.kind, interval, files[0], files[1] if len(files) > 1 else None
 
 
 def scheduler_status(config) -> tuple[str, int | None]:
-    kind, interval, first, second = _scheduler_paths(config)
-    if kind == "macos":
-        return ("installed", interval) if first.exists() else ("absent", None)
-    return ("installed", interval) if first.exists() and second and second.exists() else ("absent", None)
+    try:
+        kind, interval, first, second = _scheduler_paths(config)
+    except platforms.UnsupportedPlatform:
+        return ("unsupported", None)
+    files = [path for path in (first, second) if path is not None]
+    return ("installed", interval) if all(path.exists() for path in files) else ("absent", None)
 
 
 def _scheduler_command(config, *, hold_secrets: bool = False) -> list[str]:
-    # Do not resolve sys.executable: in a uv/pipx tool environment the venv's
-    # python is a symlink to a shared interpreter, and following it leaves the
-    # venv, so the job starts a Python that cannot import bindery. Prefer the
-    # console script installed beside it. Options belong after `sync`; the
-    # top-level parser does not accept --vault.
-    interpreter = Path(sys.executable).absolute()
-    beside = interpreter.parent / "bindery"
-    if beside.is_file():
-        program = [str(beside)]
-    else:
-        found = shutil.which("bindery")
-        program = [str(Path(found).absolute())] if found else [str(interpreter), "-m", "bindery"]
+    # Options belong after `sync`; the top-level parser does not accept --vault.
+    program = platforms.scheduler_program(Path(sys.executable), shutil.which)
     command = [*program, "sync", "--vault", str(config.vault), "--state-dir", str(config.state_dir)]
     if _hold_secrets(hold_secrets):
         command.append("--hold-secrets")
@@ -2311,15 +2451,14 @@ def _scheduler_command(config, *, hold_secrets: bool = False) -> list[str]:
 
 
 def _systemd_quote(value: str) -> str:
-    if any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
-        raise SyncError("scheduler paths must not contain newlines or control characters")
-    value = value.replace("$", "$$").replace("%", "%%")
-    if re.fullmatch(r"[A-Za-z0-9_./:+-]+", value):
-        return value
-    return '"' + value.replace("\\", "\\\\").replace('"', '\\"').replace(" ", "\\x20") + '"'
+    try:
+        return platforms.systemd_quote(value)
+    except ValueError as exc:
+        raise SyncError(str(exc)) from exc
 
 
-def _run_scheduler_command(command: list[str]) -> None:
+def _run_scheduler_command(command: list[str] | tuple[str, ...]) -> None:
+    command = list(command)
     result = subprocess.run(command, check=False, capture_output=True, timeout=15)
     if result.returncode:
         detail = result.stderr.decode("utf-8", "replace") if isinstance(result.stderr, bytes) else result.stderr
@@ -2333,41 +2472,29 @@ def install_scheduler(config, interval: int = 300, *, write: bool = False, emit:
     try:
         if interval <= 0:
             raise SyncError("interval must be positive")
-        kind, _old, first, second = _scheduler_paths(config)
+        location = _scheduler_location(config)
         arguments = _scheduler_command(config, hold_secrets=hold_secrets)
-        command = " ".join(_systemd_quote(v) for v in arguments)
-        if kind == "macos":
-            import plistlib
-            label = first.stem
-            plist = {"Label": label, "ProgramArguments": arguments, "StartInterval": interval, "RunAtLoad": True, "StandardOutPath": str(paths.root / "scheduler.log"), "StandardErrorPath": str(paths.root / "scheduler.log")}
-            rendered = plistlib.dumps(plist).decode("utf-8")
-        else:
-            rendered = f"[Unit]\nDescription=Bindery encrypted sync\n\n[Service]\nType=oneshot\nExecStart={command}\n"
-            timer = f"[Unit]\nDescription=Bindery encrypted sync timer\n\n[Timer]\nOnBootSec={interval}s\nOnUnitActiveSec={interval}s\nPersistent=true\n\n[Install]\nWantedBy=timers.target\n"
+        try:
+            job = platforms.scheduler_job(location, arguments, interval, paths.root / "scheduler.log")
+        except ValueError as exc:
+            raise SyncError(str(exc)) from exc
         if not write:
             if emit:
-                print(rendered, end="")
-            if kind == "systemd" and emit:
-                print(timer, end="")
+                print(job.preview, end="")
             return SyncResult(0, _status_from_state(config, state), "would install scheduler")
         paths.root.mkdir(parents=True, exist_ok=True)
-        if kind == "macos":
-            atomic_write(first, rendered)
-            # bootstrap refuses a label that is already loaded (error 5) and
-            # launchd keeps running the old definition, so unload it first.
-            # A missing job is the normal first-install case, not an error.
-            subprocess.run(["launchctl", "bootout", f"gui/{os.getuid()}/{label}"],
-                           check=False, capture_output=True, timeout=15)
-            _run_scheduler_command(["launchctl", "bootstrap", f"gui/{os.getuid()}", str(first)])
-        else:
-            assert second is not None
-            atomic_write(first, rendered)
-            atomic_write(second, timer)
-            _run_scheduler_command(["systemctl", "--user", "daemon-reload"])
-            _run_scheduler_command(["systemctl", "--user", "enable", "--now", second.name])
+        for path, content in zip(location.files, job.contents):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            atomic_write(path, content)
+        for command in job.prepare:
+            subprocess.run(list(command), check=False, capture_output=True, timeout=15)
+        for command in job.install:
+            _run_scheduler_command(command)
         state.update({"interval_seconds": interval, "scheduler": "installed"})
         _save_state(paths, state)
         return SyncResult(0, _status_from_state(config, state), "scheduler installed")
+    except platforms.UnsupportedPlatform as exc:
+        return SyncResult(2, _status_from_state(config), _short_error(exc))
     except (OSError, SyncError, subprocess.SubprocessError) as exc:
         return SyncResult(1, _status_from_state(config), _short_error(exc))
 
@@ -2376,25 +2503,24 @@ def uninstall_scheduler(config, *, write: bool = False, emit: bool = True) -> Sy
     paths = paths_for(config)
     state = _load_state(paths)
     try:
-        kind, _interval, first, second = _scheduler_paths(config)
+        location = _scheduler_location(config)
         if not write:
             if emit:
-                print(f"would remove {first}")
-            if second and emit:
-                print(f"would remove {second}")
+                for path in location.files:
+                    print(f"would remove {path}")
             return SyncResult(0, _status_from_state(config, state), "would uninstall scheduler")
-        if kind == "macos":
-            _run_scheduler_command(["launchctl", "bootout", f"gui/{os.getuid()}/{first.stem}"])
-        else:
-            assert second is not None
-            _run_scheduler_command(["systemctl", "--user", "disable", "--now", second.name])
-        first.unlink(missing_ok=True)
-        if second:
-            second.unlink(missing_ok=True)
+        # The uninstall commands need no rendered job, only its name.
+        job = platforms.scheduler_job(location, ["bindery"], 300, paths.root / "scheduler.log")
+        for command in job.uninstall:
+            _run_scheduler_command(command)
+        for path in location.files:
+            path.unlink(missing_ok=True)
         state.update({"scheduler": "absent", "interval_seconds": None})
         _save_state(paths, state)
         return SyncResult(0, _status_from_state(config, state), "scheduler uninstalled")
-    except (OSError, subprocess.SubprocessError) as exc:
+    except platforms.UnsupportedPlatform as exc:
+        return SyncResult(2, _status_from_state(config), _short_error(exc))
+    except (OSError, SyncError, subprocess.SubprocessError) as exc:
         return SyncResult(1, _status_from_state(config), _short_error(exc))
 
 
