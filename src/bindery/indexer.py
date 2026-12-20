@@ -436,13 +436,16 @@ def refresh_embeddings(config: Config, store: Store, chunk_ids: list[int] | None
     """
     if not config.semantic:
         return 0
+    rows = list(store.chunks_missing_vectors(chunk_ids))
+    if not rows:
+        # Checked before the model is loaded: loading it costs hundreds of
+        # megabytes of resident memory, and most syncs change nothing that
+        # needs a vector. A long-lived process paid that for nothing.
+        return 0
     from .embed import load_backend
 
     backend = load_backend()
     if backend is None:
-        return 0
-    rows = list(store.chunks_missing_vectors(chunk_ids))
-    if not rows:
         return 0
     done = 0
     batch_size = 32

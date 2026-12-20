@@ -586,6 +586,13 @@ class Store:
             "LEFT JOIN vectors v ON v.chunk_id = c.id WHERE v.chunk_id IS NULL"
         ).fetchall()
 
+    def has_chunks_missing_vectors(self) -> bool:
+        row = self.conn.execute(
+            "SELECT 1 FROM chunks c LEFT JOIN vectors v ON v.chunk_id = c.id "
+            "WHERE v.chunk_id IS NULL LIMIT 1"
+        ).fetchone()
+        return row is not None
+
     def store_vector(self, chunk_id: int, values: list[float]) -> None:
         blob = pack_vector(values)
         self.conn.execute(

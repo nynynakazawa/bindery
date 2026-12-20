@@ -2273,10 +2273,11 @@ def _index_after_sync(config, written: list[str]) -> str:
         if written and store.ann_enabled:
             store.rebuild_vector_index()
         store.commit()
-        if config.semantic:
-            from .embed import load_backend
-            if load_backend() is None:
-                return "skipped"
+        # "skipped" means passages are left without a vector because no
+        # model could embed them. Asking the store, not loading the model,
+        # keeps a sync that embedded nothing from loading it just to report.
+        if config.semantic and store.has_chunks_missing_vectors():
+            return "skipped"
         return "ok"
     finally:
         if store is not None:

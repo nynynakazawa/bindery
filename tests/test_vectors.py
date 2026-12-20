@@ -150,3 +150,28 @@ def test_the_index_can_be_rebuilt_from_the_stored_vectors(tmp_path, backend):
 
     assert store.rebuild_vector_index() == store.stats()["vectors"]
     assert store.nearest_vectors([1.0, 0.0, 0.0], 5)
+
+
+def test_the_model_is_not_loaded_when_every_passage_has_a_vector(tmp_path, monkeypatch):
+    # Regression: every sync loaded the embedding model just to find there
+    # was nothing to embed, and a long-lived daemon then kept it resident.
+    from bindery import sync
+
+    config, vault = _build(tmp_path)
+    _note(vault, "fruit.md", "りんご")
+    instance = DirectionalBackend()
+    loads: list[int] = []
+
+    def counting_load(*_args, **_kwargs):
+        loads.append(1)
+        return instance
+
+    monkeypatch.setattr("bindery.embed.load_backend", counting_load)
+    assert sync._index_after_sync(config, []) == "ok"
+    assert loads == [1]  # one passage needed a vector
+    assert sync._index_after_sync(config, []) == "ok"
+    assert loads == [1]  # nothing left to embed: the model stays unloaded
+
+    monkeypatch.setattr("bindery.embed.load_backend", lambda *_a, **_k: None)
+    _note(vault, "more.md", "みかん")
+    assert sync._index_after_sync(config, []) == "skipped"
