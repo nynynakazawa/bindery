@@ -37,6 +37,16 @@ def no_client_location_overrides(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def isolated_model_cache(monkeypatch, tmp_path):
+    # The fastembed cache, its failure marker and the migration from the old
+    # temporary cache all touch per-user directories. Keep a test from
+    # writing there - or copying this machine's real 240MB model around.
+    monkeypatch.setenv("BINDERY_FASTEMBED_CACHE_DIR", str(tmp_path / "model-cache"))
+    monkeypatch.delenv("FASTEMBED_CACHE_PATH", raising=False)
+    monkeypatch.setattr("bindery.embed._legacy_cache_dir", lambda: tmp_path / "legacy-model-cache")
+
+
+@pytest.fixture(autouse=True)
 def use_file_key_store(monkeypatch):
     # Test keys belong in temporary state directories, including in daemon
     # subprocesses that inherit this environment.

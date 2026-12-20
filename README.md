@@ -695,6 +695,7 @@ restart, and also hides it from the tool list. Settings live in
 | `BINDERY_LIMIT` | `8` | Default passages per search. |
 | `BINDERY_CHUNK_TOKENS` | `400` | Target passage size. |
 | `BINDERY_SEMANTIC` | on | Set to `0` to force keyword-only. |
+| `BINDERY_FASTEMBED_CACHE_DIR` | per-user cache | Where the embedding model is kept. Defaults to `$XDG_CACHE_HOME/bindery/fastembed` (`~/.cache/...`), `~/Library/Caches/bindery/fastembed` on macOS, `%LOCALAPPDATA%\bindery\fastembed` on Windows; fastembed's own `FASTEMBED_CACHE_PATH` is honoured when this is unset. |
 | `BINDERY_AUTOCAPTURE` | on | Set to `0` to stop writing session records. |
 | `BINDERY_INCLUDE` | unset | Comma-separated directories to index, to the exclusion of all others. |
 | `BINDERY_EXCLUDE` | unset | Comma-separated directories never to index. |

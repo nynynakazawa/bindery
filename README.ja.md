@@ -623,6 +623,7 @@ bindery clients set other learn off --json
 | `BINDERY_LIMIT`        | `8`          | 1検索あたりの既定件数。                  |
 | `BINDERY_CHUNK_TOKENS` | `400`        | 分割後の1箇所の目標サイズ。              |
 | `BINDERY_SEMANTIC`     | 有効         | `0` にするとキーワード検索のみ。         |
+| `BINDERY_FASTEMBED_CACHE_DIR` | ユーザーのキャッシュ領域 | 埋め込みモデルの保存先。既定は `$XDG_CACHE_HOME/bindery/fastembed`（未設定なら `~/.cache/...`）、macOS は `~/Library/Caches/bindery/fastembed`、Windows は `%LOCALAPPDATA%\bindery\fastembed`。未設定時は fastembed の `FASTEMBED_CACHE_PATH` も参照します。 |
 | `BINDERY_AUTOCAPTURE`  | 有効         | `0` にするとセッション記録を書きません。 |
 | `BINDERY_INCLUDE`      | 未設定       | 索引するディレクトリをカンマ区切りで指定。指定するとその外は索引しません。 |
 | `BINDERY_EXCLUDE`      | 未設定       | 索引しないディレクトリをカンマ区切りで指定。 |

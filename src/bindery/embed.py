@@ -13,7 +13,13 @@ token cost the project exists to remove.
 from __future__ import annotations
 
 import math
+import os
+import shutil
+import sys
+import tempfile
+import uuid
 from functools import lru_cache
+from pathlib import Path
 from typing import Protocol
 
 
@@ -41,6 +47,108 @@ MULTILINGUAL_MODELS = (
 )
 
 
+def fastembed_cache_dir() -> Path:
+    """Where fastembed keeps its model files.
+
+    fastembed defaults to ``<tmp>/fastembed_cache``. A temporary directory is
+    the wrong home for a 240MB download: it vanishes on reboot or when a VM is
+    replaced, and every sync after that fetched the model again, in-line.
+
+    ``BINDERY_FASTEMBED_CACHE_DIR`` wins, then fastembed's own
+    ``FASTEMBED_CACHE_PATH`` (so a machine already configured for fastembed
+    keeps its location), then the platform's per-user cache directory.
+    """
+    for variable in ("BINDERY_FASTEMBED_CACHE_DIR", "FASTEMBED_CACHE_PATH"):
+        value = os.environ.get(variable)
+        if value:
+            return Path(value).expanduser()
+    if sys.platform == "win32":
+        local = os.environ.get("LOCALAPPDATA")
+        base = Path(local) if local else Path.home() / "AppData" / "Local"
+    elif sys.platform == "darwin":
+        base = Path.home() / "Library" / "Caches"
+    else:
+        xdg = os.environ.get("XDG_CACHE_HOME")
+        # The XDG spec says a relative value is invalid and must be ignored.
+        base = Path(xdg) if xdg and Path(xdg).is_absolute() else Path.home() / ".cache"
+    return base / "bindery" / "fastembed"
+
+
+def _legacy_cache_dir() -> Path:
+    """fastembed's own default, where earlier versions left the model."""
+    return Path(tempfile.gettempdir()) / "fastembed_cache"
+
+
+def _has_models(directory: Path) -> bool:
+    try:
+        return any(entry.name.startswith("models--") for entry in directory.iterdir())
+    except OSError:
+        return False
+
+
+def _migrate_legacy_cache(target: Path) -> None:
+    """Copy a model left in the old temporary cache into ``target``.
+
+    Best-effort: any failure leaves ``target`` as it was and the model is
+    fetched normally. Copied rather than moved, because another process may be
+    reading the old location right now. Each entry is copied under a private
+    name and renamed into place, so two processes migrating at once cannot
+    leave a half-copied model where fastembed would read it, and an entry that
+    already exists is skipped. (POSIX rename may still replace an empty entry
+    created in the instant before it; that loses nothing.) Partial downloads
+    are left behind - fastembed fetches whatever is missing.
+    """
+    legacy = _legacy_cache_dir()
+    try:
+        if legacy.resolve() == target.resolve() or not _has_models(legacy) or _has_models(target):
+            return
+        entries = [entry for entry in legacy.iterdir() if entry.name != ".locks"]
+    except OSError:
+        return
+    for entry in entries:
+        destination = target / entry.name
+        if destination.exists() or destination.is_symlink():
+            continue
+        staging = target / f".{entry.name}.migrating-{os.getpid()}-{uuid.uuid4().hex[:8]}"
+        try:
+            if entry.is_dir() and not entry.is_symlink():
+                # The hub layout links snapshots to blobs with relative links;
+                # keep them as links rather than doubling the size.
+                shutil.copytree(
+                    entry, staging, symlinks=True, ignore=shutil.ignore_patterns("*.incomplete", "*.lock")
+                )
+            else:
+                shutil.copy2(entry, staging, follow_symlinks=False)
+            if destination.exists() or destination.is_symlink():
+                continue  # another process finished first; theirs stands
+            os.rename(staging, destination)
+        except Exception:
+            pass
+        finally:
+            if staging.is_dir() and not staging.is_symlink():
+                shutil.rmtree(staging, ignore_errors=True)
+            elif staging.exists() or staging.is_symlink():
+                try:
+                    staging.unlink()
+                except OSError:
+                    pass
+
+
+def _prepared_cache_dir() -> Path | None:
+    """The persistent cache directory, created, or ``None`` if it cannot be.
+
+    ``None`` means "let fastembed use its default" - an unwritable cache
+    location must cost persistence, not semantic search.
+    """
+    try:
+        target = fastembed_cache_dir()
+        target.mkdir(parents=True, exist_ok=True)
+    except Exception:
+        return None
+    _migrate_legacy_cache(target)
+    return target
+
+
 class _FastEmbedBackend:
     """`fastembed` - ONNX runtime, no torch, multilingual model available."""
 
@@ -53,7 +161,12 @@ class _FastEmbedBackend:
             available = {m["model"]: m for m in TextEmbedding.list_supported_models()}
         except Exception:
             available = {}
-        options = {"local_files_only": True} if local_files_only else {}
+        options: dict = {"local_files_only": True} if local_files_only else {}
+        # The same directory in both modes: a dashboard search that looks for
+        # the model anywhere else finds nothing, even when it is on disk.
+        cache_dir = _prepared_cache_dir()
+        if cache_dir is not None:
+            options["cache_dir"] = str(cache_dir)
         for candidate in MULTILINGUAL_MODELS:
             if available and candidate not in available:
                 continue
