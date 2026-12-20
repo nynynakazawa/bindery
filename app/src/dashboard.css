@@ -293,4 +293,11 @@ button:focus-visible, summary:focus-visible, .MuiButtonBase-root.Mui-focusVisibl
 .setting-toggle.MuiFormControlLabel-root { display: flex; justify-content: space-between; gap: 8px; margin: 0; }
 .permission-group { min-width: 0; margin: 12px 0 0; border: 1px solid var(--line); border-radius: 12px; padding: 8px 14px 12px; }
 .permission-group legend { padding: 0 6px; font-weight: 600; }
-.permission-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(145px, 1fr)); gap: 0 16px; }
+.permission-note { color: var(--secondary); font-size: 13px; }
+.permission-hidden { margin-top: 14px; }
+.permission-hidden summary { cursor: pointer; font-weight: 600; }
+.permission-row + .permission-row { border-top: 1px solid var(--line); padding-top: 6px; }
+.permission-row strong { font-size: 13px; }
+.permission-row:has(strong) { display: grid; grid-template-columns: minmax(75px, 14%) 1fr; align-items: center; gap: 8px; }
+@media (max-width: 700px) { .permission-row:has(strong) { display: block; } }
+.permission-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)); gap: 0 12px; }

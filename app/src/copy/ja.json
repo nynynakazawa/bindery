@@ -213,6 +213,8 @@
   "daemon.retrying": "デーモンが停止しました。再起動を試みます",
   "daemon.unavailable": "Bindery CLI を利用できません",
   "permissions.title": "クライアントの権限",
+  "permissions.ambiguous": "利用中のクライアントを特定できない場合は、候補すべてが許可した操作だけを実行できます。",
+  "permissions.undetected": "未検出（{count}件）",
   "permissions.other": "その他のAI",
   "permissions.loadFailed": "クライアントの権限を読み込めませんでした",
   "permissions.saveFailed": "権限を保存できませんでした",

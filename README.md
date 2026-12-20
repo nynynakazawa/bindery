@@ -671,12 +671,18 @@ not be confirmed) get the JSON to paste instead. Every registration sets
 `BINDERY_CLIENT=<id>` so the server knows who is calling.
 
 Each tool (`search read write learn review links reindex status`) can be turned
-off per client. Clients outside the major ones share one setting, "other",
-which also applies to callers that do not identify themselves:
+off per client. In Connections, expand the undetected section to see clients that Bindery did not find.
+The GUI uses `permission_clients` in the JSON response to group desktop, CLI and editor permissions by product.
+
+Each variant inherits its previous settings. The example disables writes across Codex and then allows them for the CLI alone.
+Setting the same tool on the parent again clears its individual overrides.
+If multiple variants share a registration and Bindery cannot distinguish them, all candidates must allow the tool.
+Unidentified clients and those without individual controls share the `other` setting.
 
 ```bash
 bindery clients list --json
 bindery clients set codex write off --json
+bindery clients set codex-cli write on --json
 bindery clients set other learn off --json
 ```
 

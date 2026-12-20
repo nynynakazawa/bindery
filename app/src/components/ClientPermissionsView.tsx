@@ -1,5 +1,4 @@
 import { useEffect, useState } from "react";
-import { Chip } from "@mui/material";
 import { permissions } from "../../electron/contract";
 import { t } from "../copy";
 import { useDashboardData } from "../lib/dashboardData";
@@ -37,7 +36,9 @@ export function ClientPermissionsView() {
     try {
       const updated = await api.setClientPermission(change);
       if (updated.error !== null) setSaveError(updated.error);
-      else {
+      else if (updated.id === "other" && data.clients.some((client) => client.family)) {
+        await refresh(true);
+      } else {
         const matchesUpdatedGroup = (client: ClientPermissions) =>
           updated.id === "other" ? client.group === "other" : client.id === updated.id;
         const clients = data.clients.some(matchesUpdatedGroup)
@@ -59,14 +60,48 @@ export function ClientPermissionsView() {
     {error && <Problem title={t("permissions.loadFailed")} detail={error} retry={() => void refresh(true)} />}
     {saveError && <Problem title={t("permissions.saveFailed")} detail={saveError} />}
     {loading && <LoadingRows count={3} />}
-    {groups.map((client) => <fieldset className="permission-group" key={client.id}>
-      <legend>{client.label}</legend>
-      {client.group === "major" && <Chip variant="outlined" size="small" label={t(client.detected ? "clients.detected" : "clients.notDetected")} />}
-      <div className="permission-grid">
-        {permissions.map((permission) => <Toggle key={permission} label={t(`permissions.${permission}`)}
-          checked={client.permissions[permission]} disabled={pending || loading}
-          onChange={(enabled) => void update({ id: client.id, permission, enabled })} />)}
-      </div>
-    </fieldset>)}
+    {data?.error === null && <PermissionRows clients={groups} disabled={pending || loading} update={update} />}
   </Panel>;
+}
+
+export function PermissionRows({ clients, disabled, update }: {
+  clients: ClientPermissions[];
+  disabled: boolean;
+  update: (change: PermissionChange) => void;
+}) {
+  function renderFamilies(rows: ClientPermissions[]) {
+    const families = new Map<string, ClientPermissions[]>();
+    for (const client of rows) {
+      const key = client.family ? `family:${client.family}` : client.id;
+      const members = families.get(key) ?? [];
+      members.push(client);
+      families.set(key, members);
+    }
+    return Array.from(families, ([key, members]) => (
+      <fieldset className="permission-group" key={key}>
+        <legend>{members[0].family || members[0].label}</legend>
+        {members.map((client) => (
+          <div className="permission-row" key={client.id} role="group" aria-label={client.label}>
+            {client.family && <strong>{client.label}</strong>}
+            <div className="permission-grid">
+              {permissions.map((permission) => <Toggle key={permission} label={t(`permissions.${permission}`)}
+                checked={client.permissions[permission]} disabled={disabled}
+                onChange={(enabled) => update({ id: client.id, permission, enabled })} />)}
+            </div>
+          </div>
+        ))}
+      </fieldset>
+    ));
+  }
+
+  const undetected = clients.filter((client) => !client.detected);
+  return <>
+    {clients.some((client) => client.family) && <p className="permission-note">{t("permissions.ambiguous")}</p>}
+    {clients.some((client) => client.detected) && <strong>{t("clients.detected")}</strong>}
+    {renderFamilies(clients.filter((client) => client.detected))}
+    {undetected.length > 0 && <details className="permission-hidden">
+      <summary>{t("permissions.undetected", { count: undetected.length })}</summary>
+      {renderFamilies(undetected)}
+    </details>}
+  </>;
 }

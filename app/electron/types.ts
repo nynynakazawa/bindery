@@ -13,6 +13,7 @@ export interface ClientInfo {
 }
 
 export interface ClientPermissions {
+  family?: string;
   id: string;
   label: string;
   group: "major" | "other";

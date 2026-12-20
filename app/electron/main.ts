@@ -214,11 +214,19 @@ async function runContract<T extends object>(args: string[], options?: CommandOp
 }
 
 async function listClientPermissions(): Promise<CliResponse<{ clients: ClientPermissions[] }>> {
-  const result = await runContract<{ clients: ClientPermissions[] }>(["clients", "list", "--json"]);
-  return contractResponse(result, ({ clients }) => Array.isArray(clients) && clients.every((client) =>
-    (client.group === "major" || client.group === "other") &&
-    permissions.every((permission) => typeof client.permissions?.[permission] === "boolean")),
-  "Client permissions unavailable");
+  type Listing = { clients: ClientPermissions[]; permission_clients?: ClientPermissions[] };
+  const result = await runContract<Listing>(["clients", "list", "--json"]);
+  const rows = (listing: Partial<Listing>) =>
+    listing.permission_clients === undefined ? listing.clients : listing.permission_clients;
+  const response = contractResponse<Listing>(result, (listing) => {
+    const clients = rows(listing);
+    return Array.isArray(clients) && clients.every((client) =>
+      typeof client?.id === "string" && typeof client.label === "string" && typeof client.detected === "boolean" &&
+      (client.family === undefined || typeof client.family === "string") &&
+      (client.group === "major" || client.group === "other") &&
+      permissions.every((permission) => typeof client.permissions?.[permission] === "boolean"));
+  }, "Client permissions unavailable");
+  return response.error === null ? { clients: rows(response)!, error: null } : response;
 }
 
 async function setClientPermission({ id, permission, enabled }: PermissionChange): Promise<CliResponse<PermissionUpdate>> {

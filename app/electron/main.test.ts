@@ -160,3 +160,14 @@ it("does not confuse an older note payload with the editable contract", async ()
   runJsonCommand.mockResolvedValueOnce({ value: { notes: [{ path: "note.md", title: "Old", mtime: 1 }] }, output: { code: 0 } });
   expect(await invoke(IPC_CHANNELS.listNotes)).toEqual({ error: "Note index unavailable" });
 });
+
+it("prefers permission clients over registration rows even for an empty list", async () => {
+  const child = { id: "codex-cli", family: "Codex", label: "CLI", group: "major", detected: true,
+    permissions: Object.fromEntries(permissions.map((permission) => [permission, true])) };
+  for (const rows of [[child], []]) {
+    runJsonCommand.mockResolvedValueOnce({
+      value: { clients: [{ id: "codex" }], permission_clients: rows }, output: { code: 0 },
+    });
+    expect(await invoke(IPC_CHANNELS.listClientPermissions)).toEqual({ clients: rows, error: null });
+  }
+});

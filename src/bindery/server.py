@@ -88,6 +88,7 @@ class MemoryServer:
         #: Which client launched this server: BINDERY_CLIENT, else a guess
         #: from the parent process, else "unknown" (the "other" group).
         self.client_id = permissions.resolve_client_id()
+        self.permission_id = permissions.resolve_permission_id(self.client_id)
         self._holder: leases.Holder | None = None
         #: Notes this process holds a lease on, and when it last wrote each.
         self._leased: dict[str, float] = {}
@@ -671,8 +672,8 @@ class MemoryServer:
         # Enforced here, on every call, whatever the client shows or caches
         # (§9). The file is re-read when it changes, so a toggle in the GUI
         # applies from the next call without restarting anything.
-        if not permissions.allowed(self.config.state_dir, self.client_id, key):
-            return permissions.denial(key, self.client_id)
+        if not permissions.allowed(self.config.state_dir, self.permission_id, key):
+            return permissions.denial(key, self.permission_id)
         with self._lock:
             self._refresh_after_sync()
             return handler(args)
@@ -757,7 +758,7 @@ def build_server(config: Config):
         tools = await list_all_tools()
         return [
             tool for tool in tools
-            if permissions.allowed(config.state_dir, memory.client_id, tool.name.removeprefix("memory_"))
+            if permissions.allowed(config.state_dir, memory.permission_id, tool.name.removeprefix("memory_"))
         ]
 
     mcp.list_tools = list_permitted_tools

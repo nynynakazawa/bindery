@@ -213,6 +213,8 @@
   "daemon.retrying": "Daemon stopped. Retrying.",
   "daemon.unavailable": "Bindery CLI unavailable",
   "permissions.title": "Client permissions",
+  "permissions.ambiguous": "If the client is ambiguous, only actions allowed by all possible clients are available.",
+  "permissions.undetected": "Not detected ({count})",
   "permissions.other": "Other AI",
   "permissions.loadFailed": "Could not load client permissions",
   "permissions.saveFailed": "Could not save the permission",

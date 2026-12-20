@@ -592,6 +592,52 @@ def _json_error(code: str, message: str, exit_code: int, **extra) -> int:
     return exit_code
 
 
+_PERMISSION_FAMILIES = {
+    "codex": "Codex", "claude": "Claude", "devin": "Devin", "kiro": "Kiro",
+    "cline": "Cline", "copilot-xcode-eclipse": "GitHub Copilot",
+}
+_PERMISSION_LABELS = {
+    "claude-desktop": ("Claude", "Claude Desktop"),
+    "vscode": ("GitHub Copilot", "VS Code"),
+    "copilot-cli": ("GitHub Copilot", "CLI"),
+    "copilot-jetbrains": ("GitHub Copilot", "JetBrains"),
+    "tabnine": ("Tabnine", "CLI"), "tabnine-ide": ("Tabnine", "IDE"),
+}
+_HOST_LABELS = {"app": "App", "cli": "CLI", "vscode": "VS Code", "ide": "IDE",
+                "xcode": "Xcode", "eclipse": "Eclipse"}
+
+
+def _permission_detected(client_id: str) -> bool:
+    home = Path.home()
+    parent, host = client_id.rsplit("-", 1)
+    if host == "cli":
+        name = "kiro-cli" if parent == "kiro" else parent
+        # Finder launches the GUI without the interactive shell's PATH.
+        paths = [os.environ.get("PATH", ""), home / ".volta/bin", home / ".local/bin",
+                 Path("/opt/homebrew/bin"), Path("/usr/local/bin")]
+        return shutil.which(name, path=os.pathsep.join(map(str, paths))) is not None
+    if host == "vscode":
+        extension = {"codex": "openai.chatgpt", "claude": "anthropic.claude-code",
+                     "cline": "saoudrizwan.claude-dev"}[parent]
+        return any(path.is_dir() for root in (".vscode", ".vscode-insiders", ".vscode-server")
+                   for path in (home / root / "extensions").glob(extension + "-*"))
+    if host == "eclipse":
+        return any((home / ".eclipse").glob("**/com.microsoft.copilot*")) or any(
+            (home / ".p2/pool/plugins").glob("com.microsoft.copilot*"))
+    app = "GitHub Copilot for Xcode" if host == "xcode" else _PERMISSION_FAMILIES[parent]
+    for root in (Path("/Applications"), home / "Applications"):
+        if (root / (app + ".app")).is_dir():
+            return True
+        if parent == "codex" and (root / "ChatGPT.app/Contents/Resources/codex-cli").is_dir():
+            return True
+    if sys.platform == "win32":
+        local = Path(os.environ.get("LOCALAPPDATA") or home / "AppData/Local")
+        return any((folder / (app + ".exe")).is_file() for folder in
+                   (local / "Programs" / app, local / app, local / "Microsoft/WindowsApps"))
+    return any((root / (app.lower() + ".desktop")).is_file()
+               for root in (home / ".local/share/applications", Path("/usr/share/applications")))
+
+
 def cmd_clients_list(args: argparse.Namespace) -> int:
     """`clients list --json` (§12.4): every registry client and its permissions."""
     from . import clients_registry, permissions
@@ -611,6 +657,26 @@ def cmd_clients_list(args: argparse.Namespace) -> int:
         })
     payload = {"clients": clients, "other": {"permissions": permissions.effective(config.state_dir, "other")}}
     if getattr(args, "json", False):
+        rows = []
+        for row in clients:
+            parent = row["id"]
+            if parent in permissions.SPLITS:
+                for child in permissions.SPLITS[parent]:
+                    rows.append({
+                        **row, "id": child, "group": clients_registry.MAJOR,
+                        "family": _PERMISSION_FAMILIES[parent],
+                        "label": ("Claude Code (App)" if child == "claude-app" else
+                                  "Desktop" if child.endswith("-app") else _HOST_LABELS[child.rsplit("-", 1)[1]]),
+                        "detected": _permission_detected(child),
+                        "permissions": permissions.effective(config.state_dir, child),
+                        "registrable": False,
+                    })
+            elif parent in _PERMISSION_LABELS:
+                family, label = _PERMISSION_LABELS[parent]
+                rows.append({**row, "family": family, "label": label, "group": clients_registry.MAJOR})
+            else:
+                rows.append(row)
+        payload["permission_clients"] = rows
         print(json.dumps(payload, ensure_ascii=False))
         return 0
     for row in clients:

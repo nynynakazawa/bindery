@@ -600,11 +600,18 @@ Qwen Code、Amp、Warp、Zed、OpenCode、Kilo Code、Cline、Trae、Mistral Vib
 貼り付ける JSON を表示します。登録には必ず `BINDERY_CLIENT=<id>` が入り、サーバーは呼び出し元を識別できます。
 
 ツール（`search read write learn review links reindex status`）はクライアントごとに止められます。
-主要なクライアント以外は「その他のAI」（`other`）の1組を共有し、名乗らない呼び出し元にもこれが効きます。
+「接続」→「クライアントの権限」では、Codex などの製品ごとにアプリ、CLI、拡張機能の権限を設定できます。
+検出済みのクライアントが先に並びます。未検出のものは一覧を開くと設定できます。
+
+各クライアントは従来の設定を引き継ぎます。たとえば、下の例では Codex 全体の書き込みを止めてから CLI だけに許可します。
+もう一度 Codex 全体の書き込みを設定すると、その項目の個別設定は解除されます。
+同じ登録を使うクライアントを区別できないときは、候補のすべてが許可した操作だけを実行できます。
+個別の設定欄がないクライアントと識別できない接続には「その他のAI」（`other`）の設定を使います。
 
 ```bash
 bindery clients list --json
 bindery clients set codex write off --json
+bindery clients set codex-cli write on --json
 bindery clients set other learn off --json
 ```
 

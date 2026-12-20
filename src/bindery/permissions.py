@@ -1,8 +1,7 @@
 """Per-client permissions for the memory tools (design §9).
 
-Eight keys, one per ``memory_<key>`` tool, all on by default. A major client
-has its own set; every other client - and any server whose caller cannot be
-identified - shares the one set of the "other" group ("その他のAI").
+Eight keys, one per ``memory_<key>`` tool, all on by default. Variants inherit
+their registration defaults. Unidentified callers use the "other" group.
 
 The file is ``<state-dir>/permissions.json``. It is not synced: which agents
 are installed, and how far each is trusted, is a decision about this machine.
@@ -16,6 +15,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 from pathlib import Path
 
@@ -24,6 +24,25 @@ from .safeio import atomic_write, file_lock
 
 KEYS = ("search", "read", "write", "learn", "review", "links", "reindex", "status")
 OTHER = clients_registry.OTHER
+
+
+# Registration stays at the shared config file. Only permissions split by host.
+SPLITS = {
+    "codex": ("codex-app", "codex-cli", "codex-vscode"),
+    "claude": ("claude-app", "claude-cli", "claude-vscode"),
+    "devin": ("devin-app", "devin-cli"),
+    "kiro": ("kiro-ide", "kiro-cli"),
+    "cline": ("cline-cli", "cline-vscode"),
+    "copilot-xcode-eclipse": ("copilot-xcode", "copilot-eclipse"),
+}
+PARENT = {child: parent for parent, children in SPLITS.items() for child in children}
+PROMOTED = {"copilot-jetbrains", "tabnine", "tabnine-ide"}
+
+
+def _group(client_id: str) -> str:
+    if client_id in PARENT or client_id in PROMOTED or client_id in SPLITS:
+        return client_id
+    return clients_registry.permission_group(client_id)
 
 
 class PermissionError_(ValueError):
@@ -59,9 +78,24 @@ def _load(state_dir: Path) -> dict:
 
 
 def effective(state_dir: Path, client_id: str) -> dict[str, bool]:
-    stored = _load(state_dir).get(clients_registry.permission_group(client_id), {})
-    stored = stored if isinstance(stored, dict) else {}
-    return {key: stored.get(key) is not False for key in KEYS}
+    groups = _load(state_dir)
+    client_id = clients_registry.canonical_id(client_id)
+
+    def settings(group: str) -> dict:
+        value = groups.get(group)
+        return value if isinstance(value, dict) else {}
+
+    def child_settings(child: str) -> dict:
+        parent = PARENT.get(child, child)
+        values = settings(clients_registry.permission_group(parent)).copy()
+        if parent in SPLITS:
+            values.update(settings(parent))
+        values.update(settings(_group(child)))
+        return values
+
+    # A shared registration without a reliable host must satisfy every candidate.
+    candidates = [child_settings(child) for child in SPLITS.get(client_id, (client_id,))]
+    return {key: all(row.get(key) is not False for row in candidates) for key in KEYS}
 
 
 def allowed(state_dir: Path, client_id: str, key: str) -> bool:
@@ -71,13 +105,13 @@ def allowed(state_dir: Path, client_id: str, key: str) -> bool:
 
 
 def resolve_target(target: str) -> str:
-    """The stored group for a CLI target: a major id, or ``other``."""
-    if target == OTHER:
-        return OTHER
+    """Resolve a registration or permission-only target to its storage key."""
+    if target == OTHER or target in PARENT:
+        return target
     client = clients_registry.get(target)
     if client is None:
         raise PermissionError_(f"unknown client id: {target}")
-    return clients_registry.permission_group(client.id)
+    return _group(client.id)
 
 
 def set_permission(state_dir: Path, target: str, key: str, value: bool) -> str:
@@ -94,8 +128,20 @@ def set_permission(state_dir: Path, target: str, key: str, value: bool) -> str:
         groups = current.get("groups") if isinstance(current, dict) else None
         groups = groups if isinstance(groups, dict) else {}
         entry = groups.get(group) if isinstance(groups.get(group), dict) else {}
+        if group == OTHER:
+            # Preserve pre-upgrade defaults before changing the shared fallback.
+            for separate in PROMOTED | {"copilot-xcode-eclipse"}:
+                if not isinstance(groups.get(separate), dict):
+                    groups[separate] = {}
+                groups[separate].setdefault(key, entry.get(key) is not False)
         entry[key] = bool(value)
         groups[group] = entry
+        for child in SPLITS.get(group, ()):
+            override = groups.get(child)
+            if isinstance(override, dict):
+                override.pop(key, None)
+                if not override:
+                    del groups[child]
         atomic_write(path, json.dumps({"version": 1, "groups": groups}, ensure_ascii=False, sort_keys=True, indent=2) + "\n")
     _cache.pop(path, None)
     return group
@@ -152,3 +198,93 @@ def _guess_from_parents(max_depth: int = 6) -> str:
             return detected
         pid = ppid
     return "unknown"
+
+
+def _host_from_path(parent: str, executable: str) -> str | None:
+    path = executable.lower().replace("\\", "/").removesuffix(".exe")
+    if len(path) > 2 and path[1:3] == ":/":
+        path = path[2:]
+    if not path.startswith("/"):
+        return None
+    name = Path(path).name
+    extension = {"codex": "openai.chatgpt", "claude": "anthropic.claude-code",
+                 "cline": "saoudrizwan.claude-dev"}.get(parent)
+    if extension and re.search(r"/extensions/" + re.escape(extension) + r"(?:-[0-9][^/]*)?/", path):
+        return parent + "-vscode"
+    if parent == "copilot-xcode-eclipse":
+        if "/github copilot for xcode.app/contents/" in path or "/xcode.app/contents/" in path:
+            return "copilot-xcode"
+        if "/eclipse.app/contents/" in path or name == "eclipse":
+            return "copilot-eclipse"
+        return None
+    if parent == "codex" and "/chatgpt.app/contents/" in path:
+        return "codex-app"
+    if parent == "claude" and "/.local/share/claude/versions/" in path:
+        return "claude-cli"
+    if parent == "kiro" and name == "kiro-cli":
+        return "kiro-cli"
+    if parent in {"kiro", "devin", "claude", "codex"} and (
+        path.endswith((f"/programs/{parent}/{parent}", f"/opt/{parent}/{parent}"))
+        or f"/{parent}/resources/" in path or f"/{parent}/app-" in path
+        or ("/windowsapps/openai.codex_" in path and parent == "codex")
+    ):
+        return "kiro-ide" if parent == "kiro" else parent + "-app"
+    if f"/{parent}.app/contents/" in path:
+        return {"kiro": "kiro-ide", "cline": None}.get(parent, parent + "-app")
+    if parent == "cline" and "/visual studio code.app/contents/" in path:
+        return "cline-vscode"
+    if "/extensions/" in path or ".app/contents/" in path:
+        return None
+    if name == ("kiro-cli" if parent == "kiro" else parent) and (
+        "/bin/" in path or "/@openai/codex" in path or "/npm/" in path
+    ):
+        return parent + "-cli"
+    return None
+
+
+def _ancestor_paths():
+    if os.name == "nt":
+        import psutil
+
+        try:
+            for process in psutil.Process().parents()[:6]:
+                yield process.exe()
+        except (psutil.Error, OSError):
+            pass
+        return
+    pid = os.getppid()
+    for _ in range(6):
+        if pid <= 1:
+            break
+        try:
+            result = subprocess.run(["/bin/ps", "-o", "ppid=,comm=", "-p", str(pid)],
+                                    capture_output=True, text=True, check=False, timeout=2)
+            ppid, executable = result.stdout.strip().split(None, 1)
+            next_pid = int(ppid)
+        except (OSError, subprocess.SubprocessError, ValueError):
+            break
+        if Path("/proc/self/exe").exists():
+            try:
+                executable = os.readlink(f"/proc/{pid}/exe")
+            except OSError:
+                break
+        pid = next_pid
+        yield executable
+
+
+def resolve_permission_id(client_id: str) -> str:
+    """Use the enclosing host when it embeds a CLI, stopping at terminal boundaries."""
+    parent = clients_registry.canonical_id(client_id)
+    if parent not in SPLITS:
+        return client_id
+    candidate = client_id
+    for executable in _ancestor_paths():
+        name = Path(executable).stem.lower().lstrip("-")
+        if name in {"sh", "zsh", "bash", "fish", "dash", "tmux", "cmd", "powershell", "pwsh"}:
+            break
+        host = _host_from_path(parent, executable)
+        if host:
+            if not host.endswith("-cli"):
+                return host
+            candidate = host
+    return candidate
