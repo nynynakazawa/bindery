@@ -1052,30 +1052,156 @@ def _read_remote_manifest(paths: SyncPaths, master: bytes, sync_id: str, commit:
     return document, _sha256(plaintext), generation
 
 
-def _manifest_candidates(paths: SyncPaths, master: bytes, sync_id: str, commit: str | None) -> dict[str, tuple[dict, int]]:
-    """Index authenticated manifests reachable from a remote ref.
+#: Upper bound on the ciphertext one ``git cat-file --batch`` process returns,
+#: so batching the reads does not bring back the memory spikes 0.1.1 removed.
+BLOB_CHUNK_BYTES = 8 * 1024 * 1024
+
+
+def _parse_cat_file(output: bytes, specs: list[str], *, contents: bool) -> list[tuple[str, int | bytes | None]]:
+    results: list[tuple[str, int | bytes | None]] = []
+    offset = 0
+    for spec in specs:
+        end = output.find(b"\n", offset)
+        if end < 0:
+            raise GitReadError("git cat-file returned a truncated reply")
+        fields = output[offset:end].split()
+        offset = end + 1
+        if len(fields) != 3 or fields[1] != b"blob":
+            # "missing", "ambiguous" or not a blob. A non-blob reply still
+            # carries its content in --batch mode and must be skipped.
+            if contents and len(fields) == 3 and fields[2].isdigit():
+                offset += int(fields[2]) + 1
+            results.append((spec, None))
+            continue
+        size = int(fields[2])
+        if contents:
+            data = output[offset:offset + size]
+            if len(data) != size:
+                raise GitReadError("git cat-file returned a truncated reply")
+            offset += size + 1
+            results.append((spec, data))
+        else:
+            results.append((spec, size))
+    return results
+
+
+def _cat_file(paths: SyncPaths, mode: str, specs: list[str]) -> list[tuple[str, int | bytes | None]]:
+    if not specs:
+        return []
+    result = _git(paths, "cat-file", mode, input_data="".join(f"{spec}\n" for spec in specs).encode("utf-8"),
+                  check=False)
+    if result.returncode:
+        detail = result.stderr.decode("utf-8", "replace") or f"exit status {result.returncode}"
+        raise GitReadError(f"git could not read blobs: {_short_error(detail)}")
+    return _parse_cat_file(result.stdout, specs, contents=mode == "--batch")
+
+
+def _iter_blobs(paths: SyncPaths, specs: list[str], *, chunk_bytes: int = BLOB_CHUNK_BYTES):
+    """Yield ``(spec, bytes)`` for each ``<rev>:<path>`` spec, in order.
+
+    Replaces one ``git show`` per blob with one ``--batch-check`` and one
+    ``--batch`` per ``chunk_bytes`` of content; on a VM each git process
+    costs tens of milliseconds, and a sync used to start thousands. ``None``
+    means git did not return a blob for that spec; callers fall back to
+    :func:`_git_show`, which tells an absent path from a read failure.
+    Chunks are read only as the caller consumes them; a blob larger than
+    ``chunk_bytes`` is also reported as ``None``.
+    """
+    chunk: list[str] = []
+    chunk_size = 0
+    for spec, size in _cat_file(paths, "--batch-check", specs):
+        # A blob larger than a whole chunk is left to the single-object read,
+        # which needs no more memory than it did before batching.
+        if size is None or int(size) > chunk_bytes:
+            if chunk:
+                yield from _cat_file(paths, "--batch", chunk)
+                chunk, chunk_size = [], 0
+            yield spec, None
+            continue
+        if chunk and chunk_size + int(size) > chunk_bytes:
+            yield from _cat_file(paths, "--batch", chunk)
+            chunk, chunk_size = [], 0
+        chunk.append(spec)
+        chunk_size += int(size)
+    if chunk:
+        yield from _cat_file(paths, "--batch", chunk)
+
+
+#: Commits whose manifests are requested from git at once while walking the
+#: history; the window doubles up to the maximum when the chain reaches further.
+MANIFEST_WINDOW_FIRST = 32
+MANIFEST_WINDOW_MAX = 1024
+
+
+class _ManifestHistory:
+    """Authenticated manifests reachable from a remote ref, indexed on demand.
 
     Git is only used to find encrypted manifest blobs. The acceptance decision
-    below follows the authenticated ``previous_hash`` values and generations;
-    Git parent relationships are deliberately not part of that decision.
+    in :func:`_check_rollback` follows the authenticated ``previous_hash``
+    values and generations; Git parent relationships are deliberately not
+    part of that decision.
+
+    Commits are read newest first and only until the requested hash turns
+    up, so a sync that is a few generations behind reads a few manifests
+    instead of the whole history. A lookup that fails has read everything,
+    so every answer equals the one a full index would give: equal hashes
+    mean equal plaintext, and the generation is checked against it.
     """
-    if not commit:
-        return {}
-    candidates: dict[str, tuple[dict, int]] = {}
-    commits = _git_text(paths, "rev-list", commit, check=False).splitlines()
-    for item in commits:
-        blob = _git_show(paths, item, "manifest.enc")
-        if not blob:
-            continue
-        try:
-            generation, plaintext = decrypt_manifest(master, sync_id, blob)
-            document = json.loads(plaintext.decode("utf-8"))
-        except (SyncBlocked, UnicodeDecodeError, ValueError, TypeError):
-            continue
-        if not isinstance(document, dict) or not isinstance(document.get("files"), dict):
-            continue
-        candidates[_sha256(plaintext)] = (document, generation)
-    return candidates
+
+    def __init__(self, paths: SyncPaths, master: bytes, sync_id: str, commit: str | None):
+        self._paths, self._master, self._sync_id, self._commit = paths, master, sync_id, commit
+        self._found: dict[str, tuple[dict, int]] = {}
+        self._scan = self._index() if commit else iter(())
+        self.manifests_read = 0
+
+    def _windows(self):
+        listing = _git(self._paths, "rev-list", str(self._commit), check=False)
+        if listing.returncode:
+            # A truncated listing would make an existing predecessor look
+            # absent, and "disconnected" blocks until a person intervenes.
+            detail = listing.stderr.decode("utf-8", "replace") or f"exit status {listing.returncode}"
+            raise GitReadError(f"git could not list the remote history: {_short_error(detail)}")
+        commits = listing.stdout.decode("ascii", "replace").split()
+        start, size = 0, MANIFEST_WINDOW_FIRST
+        while start < len(commits):
+            yield [f"{item}:manifest.enc" for item in commits[start:start + size]]
+            start += size
+            size = min(size * 2, MANIFEST_WINDOW_MAX)
+
+    def _index(self):
+        for specs in self._windows():
+            yield from self._index_window(specs)
+
+    def _index_window(self, specs: list[str]):
+        for spec, blob in _iter_blobs(self._paths, specs):
+            if blob is None:
+                blob = _git_show(self._paths, spec[: -len(":manifest.enc")], "manifest.enc")
+            if not blob:
+                continue
+            self.manifests_read += 1
+            try:
+                generation, plaintext = decrypt_manifest(self._master, self._sync_id, blob)
+                document = json.loads(plaintext.decode("utf-8"))
+            except (SyncBlocked, UnicodeDecodeError, ValueError, TypeError):
+                continue
+            if not isinstance(document, dict) or not isinstance(document.get("files"), dict):
+                continue
+            digest = _sha256(plaintext)
+            self._found.setdefault(digest, (document, generation))
+            yield digest
+
+    def get(self, manifest_hash: str) -> tuple[dict, int] | None:
+        if manifest_hash in self._found:
+            return self._found[manifest_hash]
+        for digest in self._scan:
+            if digest == manifest_hash:
+                return self._found[digest]
+        return None
+
+
+def _manifest_candidates(paths: SyncPaths, master: bytes, sync_id: str, commit: str | None) -> _ManifestHistory:
+    """Index authenticated manifests reachable from a remote ref (lazily)."""
+    return _ManifestHistory(paths, master, sync_id, commit)
 
 
 class ObjectMissing(SyncBlocked):
@@ -1182,8 +1308,12 @@ def _recovered_publish_content(paths: SyncPaths, master: bytes, sync_id: str, en
 
 
 def _content_for_entry(paths: SyncPaths, master: bytes, sync_id: str, entry: dict | None, *, commit: str | None = None,
-                       vault_file: Path | None = None, recovered: list[str] | None = None) -> bytes | None:
+                       vault_file: Path | None = None, recovered: list[str] | None = None,
+                       blob: bytes | None = None) -> bytes | None:
     """The plaintext ``entry`` names, read from ``commit`` (or the local repository).
+
+    ``blob`` is the object's ciphertext at ``commit`` when the caller has
+    already read it in a batch; it is decrypted exactly as a fresh read is.
 
     When ``commit`` lacks the object, or git fails to read it, the exact
     version is looked for elsewhere (see :func:`_recover_entry_content`). The
@@ -1197,7 +1327,12 @@ def _content_for_entry(paths: SyncPaths, master: bytes, sync_id: str, entry: dic
     if not re.fullmatch(r"[0-9a-f]{32}", obj):
         raise SyncBlocked("manifest contains an invalid object id")
     try:
-        data = _read_object_at(paths, master, sync_id, commit, obj) if commit else _read_local_object(paths, master, sync_id, obj)
+        if commit and blob:
+            data = decrypt_object(master, sync_id, obj, blob)
+        elif commit:
+            data = _read_object_at(paths, master, sync_id, commit, obj)
+        else:
+            data = _read_local_object(paths, master, sync_id, obj)
     except (ObjectMissing, GitReadError) as exc:
         found = _recover_entry_content(paths, master, sync_id, entry, obj, commit=commit, vault_file=vault_file) if commit else None
         if found is None:
@@ -1374,6 +1509,33 @@ def _base_content(paths: SyncPaths, master: bytes, sync_id: str, base_commit: st
     return canonical if _sha256(canonical) == entry.get("sha256") else None
 
 
+class _PrefetchedObjects:
+    """Encrypted objects at one commit, batch-read in the order they are taken.
+
+    Purely a shortcut: ``take`` returns ``None`` whenever the batch has no
+    answer (absent object, git failure, out-of-order request), and the
+    caller then reads the object the ordinary way, which keeps the
+    missing-object recovery and its error handling unchanged.
+    """
+
+    def __init__(self, paths: SyncPaths, commit: str | None, objects: list[str]):
+        valid = [obj for obj in objects if re.fullmatch(r"[0-9a-f]{32}", obj)]
+        self._blobs = _iter_blobs(paths, [f"{commit}:objects/{obj}.enc" for obj in valid]) if commit else iter(())
+        self._commit = commit
+
+    def take(self, obj: str) -> bytes | None:
+        if not self._commit:
+            return None
+        wanted = f"{self._commit}:objects/{obj}.enc"
+        try:
+            for spec, blob in self._blobs:
+                if spec == wanted:
+                    return blob
+        except GitReadError:
+            self._blobs = iter(())
+        return None
+
+
 def _plan(config, paths: SyncPaths, master: bytes, sync_id: str, base_doc: dict, local_files: dict,
           remote_doc: dict | None, remote_commit: str | None, held: set[str],
           *, base_commit: str | None = None, record_pending_merges: bool = False,
@@ -1389,6 +1551,9 @@ def _plan(config, paths: SyncPaths, master: bytes, sync_id: str, base_doc: dict,
     local_content: dict[str, bytes | None] = {}
     remote_content: dict[str, bytes | None] = {}
     conflict_claims: dict[str, tuple[bytes, dict, str]] = {}
+    prefetched = _PrefetchedObjects(paths, remote_commit, [
+        str(remote_files[rel].get("object", "")) for rel in all_paths if rel in remote_files
+    ])
     for rel in all_paths:
         if rel in local_files:
             local_content[rel] = _vault_bytes(config.vault / rel)
@@ -1397,6 +1562,7 @@ def _plan(config, paths: SyncPaths, master: bytes, sync_id: str, base_doc: dict,
                 paths, master, sync_id, remote_files[rel], commit=remote_commit,
                 vault_file=None if _unwritable_here(rel) else config.vault / rel,
                 recovered=plan.recovered_objects,
+                blob=prefetched.take(str(remote_files[rel].get("object", ""))),
             )
             if rel.lower().endswith(".md") and remote_content[rel] is not None:
                 try:

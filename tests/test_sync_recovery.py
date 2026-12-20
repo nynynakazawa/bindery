@@ -104,6 +104,10 @@ def test_a_failing_git_read_is_a_retryable_error_not_blocked(tmp_path, monkeypat
     def oom_git(paths, *args, **kwargs):
         if args[:1] == ("show",) and args[1].endswith(f"objects/{obj}.enc"):
             return subprocess.CompletedProcess(["git", *args], -9, b"", b"")
+        # The batched read must fail the same way, and fall back to the
+        # per-object read rather than mistake the failure for absence.
+        if args[:2] == ("cat-file", "--batch") and f"objects/{obj}.enc".encode() in (kwargs.get("input_data") or b""):
+            return subprocess.CompletedProcess(["git", *args], -9, b"", b"")
         return real_git(paths, *args, **kwargs)
 
     monkeypatch.setattr(sync, "_git", oom_git)
@@ -136,6 +140,8 @@ def test_a_failing_git_read_is_served_from_an_exact_local_copy(tmp_path, monkeyp
 
     def flaky_git(paths, *args, **kwargs):
         if args[:1] == ("show",) and args[1].endswith(f"objects/{obj}.enc"):
+            return subprocess.CompletedProcess(["git", *args], 128, b"", b"fatal: Out of memory, malloc failed")
+        if args[:2] == ("cat-file", "--batch") and f"objects/{obj}.enc".encode() in (kwargs.get("input_data") or b""):
             return subprocess.CompletedProcess(["git", *args], 128, b"", b"fatal: Out of memory, malloc failed")
         return real_git(paths, *args, **kwargs)
 
