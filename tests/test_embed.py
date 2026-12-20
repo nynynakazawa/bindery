@@ -396,6 +396,7 @@ def test_a_late_cooldown_miss_waits_only_for_the_time_left(monkeypatch, tmp_path
     _unreachable_model(monkeypatch)
     marker = tmp_path / "model-cache" / embed._FAILURE_MARKER
     marker.parent.mkdir(parents=True)
-    marker.write_text(f"{time.time() - embed.FETCH_RETRY_COOLDOWN_SECONDS + 60:.3f}\n")
-    remaining = embed._fetch_cooldown_remaining()
-    assert 0 < remaining <= 60
+    failed_at = 1_000_000.0
+    marker.write_text(f"{failed_at:.3f}\n")
+    now = failed_at + embed.FETCH_RETRY_COOLDOWN_SECONDS - 60
+    assert embed._fetch_cooldown_remaining(now) == pytest.approx(60)
