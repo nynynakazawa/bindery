@@ -9,7 +9,7 @@ import type { BinderyApi, BinderySnapshot, ClientPermissions, NoteDocument, Note
  */
 const snapshot: BinderySnapshot = {
   status: {
-    version: "0.1.1",
+    version: "0.1.2",
     vault: "/Users/you/Obsidian/notes",
     vault_exists: true,
     indexed: true,
