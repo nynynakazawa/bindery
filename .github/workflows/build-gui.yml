@@ -26,9 +26,11 @@ jobs:
             artifact: windows-nsis
             path: app/release/*.exe
           - os: ubuntu-latest
-            builder-args: --linux AppImage --x64
-            artifact: linux-appimage
-            path: app/release/*.AppImage
+            builder-args: --linux AppImage deb --x64
+            artifact: linux-appimage-deb
+            path: |
+              app/release/*.AppImage
+              app/release/*.deb
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
