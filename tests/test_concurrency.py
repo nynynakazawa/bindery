@@ -146,10 +146,11 @@ def test_atomic_write_never_leaves_a_partial_file(tmp_path, monkeypatch):
     assert [p.name for p in tmp_path.iterdir()] == ["note.md"]
 
 
-def test_write_is_visible_all_at_once(tmp_path):
+def test_write_is_visible_all_at_once(tmp_path, monkeypatch):
     """A reader must never observe a half-written note."""
     import threading
 
+    from bindery import safeio
     from bindery.safeio import update_text
 
     target = tmp_path / "note.md"
@@ -158,14 +159,41 @@ def test_write_is_visible_all_at_once(tmp_path):
     target.write_text(big, encoding="utf-8")
 
     seen: list[int] = []
+    errors: list[BaseException] = []
     stop = threading.Event()
+
+    # On Windows, os.replace cannot remove a destination that some process has
+    # open without FILE_SHARE_DELETE - and Python's open() never passes it - so
+    # it fails with WinError 5 until that reader closes. atomic_write retries
+    # for a bounded time, but a reader re-opening the file back to back holds
+    # it nearly all the time and starves the writer, failing the write rather
+    # than exposing a partial note. So the reader holds off on *new* opens
+    # while a replace is in progress; a read already under way still overlaps
+    # it and drives the retry. Everything else - the truncate-and-write a
+    # non-atomic implementation would do - stays under the back-to-back reader.
+    not_replacing = threading.Event()
+    not_replacing.set()
+    replace = safeio.os.replace
+
+    def replace_while_reader_holds_off(source, destination):
+        not_replacing.clear()
+        try:
+            replace(source, destination)
+        finally:
+            not_replacing.set()
+
+    monkeypatch.setattr(safeio.os, "replace", replace_while_reader_holds_off)
 
     def reader():
         while not stop.is_set():
+            not_replacing.wait()
             try:
                 seen.append(len(target.read_text(encoding="utf-8")))
             except FileNotFoundError:  # pragma: no cover - never with rename
                 seen.append(-1)
+            except BaseException as exc:  # pragma: no cover - surfaced below
+                errors.append(exc)
+                return
 
     watcher = threading.Thread(target=reader)
     watcher.start()
@@ -176,8 +204,9 @@ def test_write_is_visible_all_at_once(tmp_path):
         stop.set()
         watcher.join()
 
+    assert not errors, errors
     # Every observation is a complete file - one length, never a partial one.
-    assert set(seen) == {len(big)}
+    assert seen and set(seen) == {len(big)}
 
 
 def test_atomic_write_retries_a_windows_sharing_violation(tmp_path, monkeypatch):
