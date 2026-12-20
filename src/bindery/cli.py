@@ -236,7 +236,9 @@ def _embed_missing(config: Config, store: Store) -> int:
         return 0
     from .embed import load_backend
 
-    backend = load_backend()
+    # Explicit: the user asked for embeddings, so a recent failed fetch from a
+    # background sync must not stop this one from trying.
+    backend = load_backend(explicit=True)
     if backend is None:
         print(
             "No embedding backend installed; keyword search remains active.\n"
@@ -1952,7 +1954,7 @@ def _prepare_semantic(config: Config) -> None:
     from .embed import load_backend
 
     print("  fetching the embedding model if it is not already cached…")
-    backend = load_backend()
+    backend = load_backend(explicit=True)
     if backend is None:
         print("  ! no embedding backend available - keyword search will still work")
         return

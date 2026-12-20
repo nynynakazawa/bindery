@@ -17,8 +17,9 @@ import os
 import shutil
 import sys
 import tempfile
+import threading
+import time
 import uuid
-from functools import lru_cache
 from pathlib import Path
 from typing import Protocol
 
@@ -45,6 +46,17 @@ MULTILINGUAL_MODELS = (
     "sentence-transformers/paraphrase-multilingual-mpnet-base-v2",
     "intfloat/multilingual-e5-large",
 )
+
+
+#: How long a failed model fetch keeps later non-interactive loads from trying
+#: again. A sync runs every few minutes in a fresh process, so without this
+#: every one of them repeated a multi-minute download that had just failed and
+#: held the sync for it. An hour bounds that to a dozen attempts a day at most,
+#: while a model that becomes reachable is picked up the same hour. Explicit
+#: setup (`bindery setup`, `bindery index --embed`) ignores it.
+FETCH_RETRY_COOLDOWN_SECONDS = 60 * 60
+
+_FAILURE_MARKER = ".bindery-fetch-failed"
 
 
 def fastembed_cache_dir() -> Path:
@@ -149,6 +161,49 @@ def _prepared_cache_dir() -> Path | None:
     return target
 
 
+def _failure_marker() -> Path:
+    return fastembed_cache_dir() / _FAILURE_MARKER
+
+
+def _fetch_cooldown_remaining(now: float | None = None) -> float:
+    """Seconds until a failed fetch may be retried; 0 when there is none."""
+    try:
+        failed_at = float(_failure_marker().read_text(encoding="utf-8").strip())
+    except (OSError, ValueError):
+        return 0.0
+    elapsed = (time.time() if now is None else now) - failed_at
+    # Tolerate a clock that moved back a little, but a timestamp far in the
+    # future must not hold the cooldown indefinitely.
+    if not -FETCH_RETRY_COOLDOWN_SECONDS < elapsed < FETCH_RETRY_COOLDOWN_SECONDS:
+        return 0.0
+    return min(FETCH_RETRY_COOLDOWN_SECONDS, FETCH_RETRY_COOLDOWN_SECONDS - elapsed)
+
+
+def _fetch_cooldown_active(now: float | None = None) -> bool:
+    return _fetch_cooldown_remaining(now) > 0
+
+
+def _record_fetch_failure() -> None:
+    marker = _failure_marker()
+    staging = marker.with_name(f"{marker.name}.{os.getpid()}-{uuid.uuid4().hex[:8]}")
+    try:
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        staging.write_text(f"{time.time():.3f}\n", encoding="utf-8")
+        os.replace(staging, marker)
+    except Exception:
+        try:
+            staging.unlink()
+        except OSError:
+            pass
+
+
+def _clear_fetch_failure() -> None:
+    try:
+        _failure_marker().unlink()
+    except Exception:
+        pass
+
+
 class _FastEmbedBackend:
     """`fastembed` - ONNX runtime, no torch, multilingual model available."""
 
@@ -210,8 +265,11 @@ class _SentenceTransformersBackend:
         return [list(map(float, vec)) for vec in vectors]
 
 
-@lru_cache(maxsize=2)
-def load_backend(*, local_files_only: bool = False) -> EmbeddingBackend | None:
+_cache: dict[bool, tuple[EmbeddingBackend | None, float | None]] = {}
+_cache_lock = threading.Lock()
+
+
+def load_backend(*, local_files_only: bool = False, explicit: bool = False) -> EmbeddingBackend | None:
     """Return the first available backend, or ``None`` when none is installed.
 
     Cache by mode, including misses. A dashboard search only uses cached model
@@ -219,18 +277,76 @@ def load_backend(*, local_files_only: bool = False) -> EmbeddingBackend | None:
 
     A missing backend is a normal, supported state rather than an error: the
     keyword index alone is a working system.
+
+    A model that could not be fetched is recorded on disk, and for
+    ``FETCH_RETRY_COOLDOWN_SECONDS`` afterwards a load only looks at files
+    already present - so a sync in a new process skips semantic indexing at
+    once instead of blocking on the same failing download. ``explicit=True`` is
+    for commands where the user asked for the model; it ignores the cooldown
+    and retries a miss this process already cached.
     """
+    with _cache_lock:
+        if local_files_only in _cache:
+            backend, expires = _cache[local_files_only]
+            fresh = expires is None or time.monotonic() < expires
+            if fresh and not (explicit and backend is None):
+                return backend
+        backend, expires = _resolve_backend(local_files_only=local_files_only, explicit=explicit)
+        _cache[local_files_only] = (backend, expires)
+        return backend
+
+
+def _resolve_backend(*, local_files_only: bool, explicit: bool) -> tuple[EmbeddingBackend | None, float | None]:
+    """The backend and, for a miss, the monotonic time to look again.
+
+    A miss without an expiry is kept for the life of the process, as before:
+    nothing is installed, so looking again would find nothing new.
+    """
+    if local_files_only:
+        # Never downloads, so it neither waits for nor records a failure.
+        return _first_backend(local_files_only=True)[0], None
+    remaining = 0.0 if explicit else _fetch_cooldown_remaining()
+    if remaining > 0:
+        backend = _first_backend(local_files_only=True)[0]
+        if backend is not None:
+            return backend, None
+        # Look again when the cooldown runs out, so a long-running server does
+        # not keep this miss for its whole life.
+        return None, time.monotonic() + remaining
+    backend, fetch_failed = _first_backend(local_files_only=False)
+    if fetch_failed:
+        # Even when a later backend loaded: the next process would otherwise
+        # sit through the same failing download before reaching it.
+        _record_fetch_failure()
+    elif backend is not None:
+        _clear_fetch_failure()
+    if backend is None and fetch_failed:
+        return None, time.monotonic() + FETCH_RETRY_COOLDOWN_SECONDS
+    return backend, None
+
+
+def _first_backend(*, local_files_only: bool) -> tuple[EmbeddingBackend | None, bool]:
+    """The first backend that loads, and whether an earlier one was installed but failed.
+
+    An import error is not a fetch failure: a machine without the library must
+    not enter a cooldown that outlasts installing it.
+    """
+    failed = False
     for factory in (_FastEmbedBackend, _SentenceTransformersBackend):
         try:
-            return factory(local_files_only=local_files_only)
-        except Exception:
+            return factory(local_files_only=local_files_only), failed
+        except ImportError:
             continue
-    return None
+        except Exception:
+            failed = True
+            continue
+    return None, failed
 
 
 def reset_backend() -> None:
     """Forget the cached backend. For tests."""
-    load_backend.cache_clear()
+    with _cache_lock:
+        _cache.clear()
 
 
 def cosine(a: list[float], b: list[float]) -> float:

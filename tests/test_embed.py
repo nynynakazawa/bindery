@@ -125,6 +125,7 @@ def test_local_backend_only_uses_cached_model_files(monkeypatch):
 
 # --- where the model is kept --------------------------------------------------
 
+import time  # noqa: E402
 from pathlib import Path  # noqa: E402
 
 
@@ -244,3 +245,157 @@ def test_a_failed_migration_does_not_fail_the_load(monkeypatch, tmp_path):
     _fake_fastembed(monkeypatch, [{"model": embed.MULTILINGUAL_MODELS[0], "dim": 384}])
     assert embed.load_backend() is not None
     assert not [p for p in (tmp_path / "model-cache").iterdir() if ".migrating-" in p.name]
+
+
+# --- not retrying a failed download on every sync -----------------------------
+
+
+def _unreachable_model(monkeypatch):
+    _fake_fastembed(monkeypatch, [{"model": embed.MULTILINGUAL_MODELS[0], "dim": 384}])
+    monkeypatch.setitem(sys.modules, "sentence_transformers", None)
+    FakeTextEmbedding.fetch_fails = True
+    FakeTextEmbedding.on_disk = False
+
+
+def _new_process():
+    embed.reset_backend()
+    FakeTextEmbedding.local_modes = []
+
+
+def test_a_failed_fetch_is_not_retried_by_the_next_process(monkeypatch, tmp_path):
+    _unreachable_model(monkeypatch)
+    assert embed.load_backend() is None
+    assert (tmp_path / "model-cache" / embed._FAILURE_MARKER).exists()
+
+    _new_process()
+    assert embed.load_backend() is None
+    # Only a look at files already on disk, never another download.
+    assert FakeTextEmbedding.local_modes == [True]
+
+
+def test_the_cooldown_still_uses_a_model_already_on_disk(monkeypatch):
+    _unreachable_model(monkeypatch)
+    assert embed.load_backend() is None
+    _new_process()
+    FakeTextEmbedding.on_disk = True
+    assert embed.load_backend() is not None
+    assert FakeTextEmbedding.local_modes == [True]
+
+
+def test_explicit_setup_ignores_the_cooldown(monkeypatch):
+    _unreachable_model(monkeypatch)
+    assert embed.load_backend() is None
+    FakeTextEmbedding.local_modes = []
+    # Same process, miss already cached - the user asked, so try again.
+    assert embed.load_backend(explicit=True) is None
+    assert FakeTextEmbedding.local_modes == [False]
+
+
+def test_the_fetch_is_retried_once_the_cooldown_passes(monkeypatch, tmp_path):
+    _unreachable_model(monkeypatch)
+    assert embed.load_backend() is None
+    marker = tmp_path / "model-cache" / embed._FAILURE_MARKER
+    marker.write_text(f"{time.time() - embed.FETCH_RETRY_COOLDOWN_SECONDS - 1:.0f}\n")
+    _new_process()
+    FakeTextEmbedding.fetch_fails = False
+    assert embed.load_backend() is not None
+    assert FakeTextEmbedding.local_modes == [False]
+    # Success clears the record.
+    assert not marker.exists()
+
+
+def test_a_cooldown_miss_expires_in_a_long_running_process(monkeypatch):
+    _unreachable_model(monkeypatch)
+    assert embed.load_backend() is None
+    _new_process()
+    assert embed.load_backend() is None  # cooldown miss, cached with an expiry
+    clock = time.monotonic() + embed.FETCH_RETRY_COOLDOWN_SECONDS + 1
+    monkeypatch.setattr(embed.time, "monotonic", lambda: clock)
+    FakeTextEmbedding.local_modes = []
+    embed.load_backend()
+    assert FakeTextEmbedding.local_modes  # looked again
+
+
+def test_explicit_success_clears_the_failure(monkeypatch, tmp_path):
+    _unreachable_model(monkeypatch)
+    assert embed.load_backend() is None
+    FakeTextEmbedding.fetch_fails = False
+    assert embed.load_backend(explicit=True) is not None
+    assert not (tmp_path / "model-cache" / embed._FAILURE_MARKER).exists()
+    _new_process()
+    assert embed.load_backend() is not None
+    assert FakeTextEmbedding.local_modes == [False]
+
+
+def test_a_missing_library_starts_no_cooldown(monkeypatch, tmp_path):
+    """Installing the library must take effect on the next sync, not an hour later."""
+    monkeypatch.setitem(sys.modules, "fastembed", None)
+    monkeypatch.setitem(sys.modules, "sentence_transformers", None)
+    assert embed.load_backend() is None
+    assert not (tmp_path / "model-cache" / embed._FAILURE_MARKER).exists()
+
+
+def test_a_local_only_miss_starts_no_cooldown(monkeypatch, tmp_path):
+    _unreachable_model(monkeypatch)
+    assert embed.load_backend(local_files_only=True) is None
+    assert not (tmp_path / "model-cache" / embed._FAILURE_MARKER).exists()
+
+
+def test_an_unwritable_failure_record_is_not_an_error(monkeypatch, tmp_path):
+    _unreachable_model(monkeypatch)
+    blocker = tmp_path / "a-file"
+    blocker.write_text("not a directory")
+    monkeypatch.setattr(embed, "_failure_marker", lambda: blocker / "marker")
+    assert embed.load_backend() is None
+    _new_process()
+    assert embed.load_backend() is None  # no record, so it simply tries again
+    assert FakeTextEmbedding.local_modes == [False]
+
+
+def test_a_future_timestamp_does_not_hold_the_cooldown(tmp_path):
+    marker = tmp_path / "model-cache" / embed._FAILURE_MARKER
+    marker.parent.mkdir(parents=True)
+    marker.write_text(f"{time.time() + 10 * embed.FETCH_RETRY_COOLDOWN_SECONDS:.0f}\n")
+    assert not embed._fetch_cooldown_active()
+    marker.write_text("garbage")
+    assert not embed._fetch_cooldown_active()
+
+
+def test_a_fallback_backend_does_not_end_the_cooldown(monkeypatch, tmp_path):
+    """fastembed failed to download; another backend loading must not hide that."""
+    _unreachable_model(monkeypatch)
+
+    class Fallback:
+        name = "fallback"
+        dim = 3
+
+        def __init__(self, *, local_files_only=False):
+            pass
+
+    monkeypatch.setattr(embed, "_SentenceTransformersBackend", Fallback)
+    assert isinstance(embed.load_backend(), Fallback)
+    assert (tmp_path / "model-cache" / embed._FAILURE_MARKER).exists()
+    _new_process()
+    assert isinstance(embed.load_backend(), Fallback)
+    assert FakeTextEmbedding.local_modes == [True]
+
+
+def test_the_failing_process_itself_retries_after_the_cooldown(monkeypatch):
+    _unreachable_model(monkeypatch)
+    assert embed.load_backend() is None
+    FakeTextEmbedding.local_modes = []
+    assert embed.load_backend() is None
+    assert FakeTextEmbedding.local_modes == []  # cached miss
+    clock = time.monotonic() + embed.FETCH_RETRY_COOLDOWN_SECONDS + 1
+    monkeypatch.setattr(embed.time, "monotonic", lambda: clock)
+    embed.load_backend()
+    assert FakeTextEmbedding.local_modes  # looked again
+
+
+def test_a_late_cooldown_miss_waits_only_for_the_time_left(monkeypatch, tmp_path):
+    _unreachable_model(monkeypatch)
+    marker = tmp_path / "model-cache" / embed._FAILURE_MARKER
+    marker.parent.mkdir(parents=True)
+    marker.write_text(f"{time.time() - embed.FETCH_RETRY_COOLDOWN_SECONDS + 60:.3f}\n")
+    remaining = embed._fetch_cooldown_remaining()
+    assert 0 < remaining <= 60
