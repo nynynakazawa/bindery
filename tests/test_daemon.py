@@ -524,3 +524,95 @@ def test_llm_merge_template_turns_any_cli_into_a_merge_command(tmp_path):
         capture_output=True, text=True,
     )
     assert result.returncode == 3 and not output.exists()
+
+
+# ------------------------------------------------------------ crash isolation
+
+def test_a_daemon_that_died_without_stopping_is_reported_on_the_next_start(configured):
+    # Regression: a daemon OOM-killed mid-sync left daemon.json at "syncing"
+    # and nothing said so; the next start looked like any other.
+    daemon.status_path(configured).parent.mkdir(parents=True, exist_ok=True)
+    daemon.status_path(configured).write_text(json.dumps({
+        "pid": 4242, "state": "syncing", "started_at": "2026-12-20T00:40:00Z",
+        "sync_started_at": "2026-12-20T00:48:00Z", "last_event": "sync_started",
+    }), encoding="utf-8")
+    clock = FakeClock()
+    d, events, _runs = _daemon(configured, clock)
+    assert d.start()
+    try:
+        warning = next(e for e in events if e.get("code") == "previous_exit_abnormal")
+        assert warning["previous"]["pid"] == 4242 and "during a sync" in warning["message"]
+        assert daemon.read_status(configured)["previous_exit"]["sync_started_at"] == "2026-12-20T00:48:00Z"
+    finally:
+        d.stop.set()
+        d.finish()
+    # A clean stop is not reported as abnormal the next time.
+    d2, events2, _ = _daemon(configured, clock)
+    assert d2.start()
+    try:
+        assert not [e for e in events2 if e.get("code") == "previous_exit_abnormal"]
+    finally:
+        d2.stop.set()
+        d2.finish()
+
+
+def test_the_daemon_syncs_in_a_child_process(tmp_path):
+    ca, _remote = _init(tmp_path, {"note.md": b"# Note\n\none\n"})
+    _ok(ca)
+    (ca.vault / "note.md").write_text("# Note\n\ntwo\n", encoding="utf-8")
+    events: list[dict] = []
+    d = daemon.Daemon(ca, emit=events.append, watcher="polling", resolver=lambda _c: [])
+    command = d._sync_command()
+    assert command[0] == sys.executable and "sync" in command and "--no-semantic" in command
+    assert d.run_sync("test") == 0
+    state = sync._load_state(sync.paths_for(ca))
+    assert state["git"] == "ok" and "sync_in_progress" not in state
+
+
+def test_a_killed_sync_child_is_recorded_and_the_daemon_carries_on(tmp_path, monkeypatch):
+    # The OOM killer, or kill -9, ending a sync must end only that sync.
+    ca, _remote = _init(tmp_path, {"note.md": b"# Note\n\none\n"})
+    _ok(ca)
+    paths = sync.paths_for(ca)
+    state = sync._load_state(paths)
+    state.update({"git": "blocked", "blocked_reason": "encrypted object x is missing"})
+    sync._save_state(paths, state)
+    events: list[dict] = []
+    d = daemon.Daemon(ca, emit=events.append, watcher="polling", resolver=lambda _c: [])
+    real_command = d._sync_command
+    monkeypatch.setattr(d, "_sync_command",
+                        lambda: [sys.executable, "-c", "import os, signal; os.kill(os.getpid(), signal.SIGKILL)"]
+                        if os.name != "nt" else [sys.executable, "-c", "import os; os._exit(137)"])
+    assert d.run_sync("test") == 1
+    crashed = next(e for e in events if e.get("code") == "sync_crashed")
+    assert "ended abnormally" in crashed["message"]
+    state = sync._load_state(paths)
+    assert state["git"] == "error" and state["blocked_reason"] is None
+    assert "ended abnormally" in state["last_error"]
+
+    monkeypatch.setattr(d, "_sync_command", real_command)
+    assert d.run_sync("retry") == 0
+    assert sync._load_state(paths)["git"] == "ok"
+
+
+def test_a_hung_sync_child_is_stopped_after_the_timeout(tmp_path, monkeypatch):
+    ca, _remote = _init(tmp_path, {"note.md": b"# Note\n"})
+    _ok(ca)
+    monkeypatch.setenv("BINDERY_DAEMON_SYNC_TIMEOUT", "1")
+    events: list[dict] = []
+    d = daemon.Daemon(ca, emit=events.append, watcher="polling", resolver=lambda _c: [])
+    monkeypatch.setattr(d, "_sync_command", lambda: [sys.executable, "-c", "import time; time.sleep(60)"])
+    assert d.run_sync("test") == 1
+    assert "did not finish within 1s" in sync._load_state(sync.paths_for(ca))["last_error"]
+
+
+def test_the_sync_child_ignores_a_bindery_package_in_the_working_directory(tmp_path, monkeypatch):
+    ca, _remote = _init(tmp_path, {"note.md": b"# Note\n"})
+    _ok(ca)
+    shadow = tmp_path / "checkout"
+    (shadow / "bindery").mkdir(parents=True)
+    (shadow / "bindery" / "__init__.py").write_text("raise SystemExit(99)\n", encoding="utf-8")
+    monkeypatch.chdir(shadow)
+    events: list[dict] = []
+    d = daemon.Daemon(ca, emit=events.append, watcher="polling", resolver=lambda _c: [])
+    assert d.run_sync("test") == 0, events

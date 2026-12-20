@@ -28,6 +28,7 @@ import queue
 import random
 import signal
 import stat
+import subprocess
 import sys
 import threading
 import time
@@ -51,6 +52,21 @@ SLEEP_JUMP = 30.0
 TICK = 0.25
 
 EXIT_ALREADY_RUNNING = 3
+
+#: Default ceiling for one sync run in its child process, in seconds. Each
+#: git network operation has its own budget (``BINDERY_SYNC_NETWORK_TIMEOUT``);
+#: this only stops a child that hangs for good. Override with
+#: ``BINDERY_DAEMON_SYNC_TIMEOUT``.
+SYNC_PROCESS_TIMEOUT = 3600.0
+
+
+def _sync_process_timeout() -> float:
+    raw = os.environ.get("BINDERY_DAEMON_SYNC_TIMEOUT", "").strip()
+    try:
+        value = float(raw) if raw else SYNC_PROCESS_TIMEOUT
+    except ValueError:
+        value = SYNC_PROCESS_TIMEOUT
+    return value if value > 0 else SYNC_PROCESS_TIMEOUT
 
 
 def _now_iso() -> str:
@@ -424,13 +440,13 @@ class Daemon:
         from . import sync
 
         self.emit("sync_started", reason=reason)
-        self._save_status(state="syncing")
+        self._save_status(state="syncing", sync_started_at=_now_iso())
         try:
             if self.sync_runner is not None:
                 result = self.sync_runner(self.config)
+                exit_code = int(result.exit_code)
             else:
-                result = sync.run_sync(self.config, hold_secrets=self.hold_secrets, lock_timeout=30.0)
-            exit_code = int(result.exit_code)
+                exit_code = self._run_sync_process()
         except Exception as exc:  # never let one bad run end the daemon
             exit_code = 1
             self.emit("warning", code="sync_crashed", message=f"{exc.__class__.__name__}: {exc}")
@@ -451,6 +467,97 @@ class Daemon:
                     self.emit("merge_failed", path=report.get("path"), reason=report.get("reason"))
         self._resolve_merges()
         return exit_code
+
+    def _sync_command(self) -> list[str]:
+        """``bindery sync --json`` for this vault, run by this same interpreter.
+
+        The child must run the code this daemon runs. ``python -c`` puts the
+        working directory first on ``sys.path``, where a checkout of some
+        other project could hold a ``bindery`` package; drop it, and put this
+        package's root first unless the interpreter already finds it there
+        (an installed package, where prepending site-packages is not wanted).
+        """
+        package_root = str(Path(__file__).resolve().parents[1])
+        bootstrap = ("import sys; root = sys.argv.pop(1); "
+                     "sys.path[:] = [p for p in sys.path if p not in ('', '.')]; "
+                     "root in sys.path or sys.path.insert(0, root); "
+                     "from bindery.cli import main; raise SystemExit(main(sys.argv[1:]))")
+        command = [sys.executable, "-c", bootstrap, package_root, "sync", "--json",
+                   "--vault", str(self.config.vault), "--state-dir", str(self.config.state_dir)]
+        if not self.config.semantic:
+            command.append("--no-semantic")
+        for directory in self.config.include or []:
+            command += ["--include", directory]
+        for directory in self.config.exclude or []:
+            command += ["--exclude", directory]
+        if self.hold_secrets:
+            command.append("--hold-secrets")
+        return command
+
+    def _run_sync_process(self) -> int:
+        """Run one sync in a child process and return its exit code.
+
+        In a child, not in this process, for two reasons. Indexing loads the
+        embedding model, and a long-lived daemon kept its hundreds of
+        megabytes (and the ONNX runtime's arenas) resident for good - 1.5GB
+        on an 8GB VM, enough for the OOM killer to pick the daemon. And a
+        sync that is killed, runs out of memory or hangs now ends only
+        itself: the daemon records what happened and syncs again later.
+        """
+        from . import platforms
+
+        environment = dict(os.environ)
+        environment["BINDERY_DAEMON_CHILD"] = "1"
+        # The result is read back as UTF-8; on Windows a pipe would otherwise
+        # use the ANSI code page and fail on a non-ASCII vault path.
+        environment["PYTHONIOENCODING"] = "utf-8"
+        options = platforms.process_group_options()
+        if os.name == "nt":
+            # A daemon started windowless must not open a console per sync.
+            options["creationflags"] = options.get("creationflags", 0) | getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        process = subprocess.Popen(
+            self._sync_command(), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+            stderr=None, env=environment, **options,
+        )
+        timeout = _sync_process_timeout()
+        try:
+            stdout, _ = process.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            platforms.stop_timed_out_process(process)
+            return self._sync_process_failed(f"sync did not finish within {int(timeout)}s and was stopped")
+        code = process.returncode
+        if code in (0, 1, 2):
+            try:
+                reported = json.loads(stdout.decode("utf-8", "replace").strip().splitlines()[-1])
+                return int(reported.get("exit_code", code))
+            except (ValueError, IndexError, AttributeError, TypeError):
+                pass
+            if code == 0:
+                return 0
+        return self._sync_process_failed(_describe_exit(code))
+
+    def _sync_process_failed(self, detail: str) -> int:
+        """Record a sync that ended without reporting, so the state says so.
+
+        The child could not write its own result. Its ``sync_in_progress``
+        marker stays, so the next run cleans up after it; until then the
+        state shows a retryable error rather than whatever it showed before.
+        """
+        from . import sync
+        from .safeio import LockTimeout
+
+        message = f"sync process ended abnormally: {detail}"
+        self.emit("warning", code="sync_crashed", message=message)
+        try:
+            with sync.sync_lock(self.config, timeout=5):
+                paths = sync.paths_for(self.config)
+                state = sync._load_state(paths)
+                state.update({"git": "error", "blocked_reason": None, "last_error": message,
+                              "last_abnormal_exit": {"at": _now_iso(), "detail": detail}})
+                sync._save_state(paths, state)
+        except (LockTimeout, OSError):
+            pass
+        return 1
 
     def _resolve_merges(self) -> None:
         from . import merge
@@ -555,10 +662,26 @@ class Daemon:
         self.watcher = Watcher(self.config, self.events, self.stop, mode=self.watcher_mode,
                                on_fallback=self._on_watcher_fallback)
         self.watcher_kind = self.watcher.kind
+        previous = read_status(self.config)
         self.status = {"pid": os.getpid(), "started_at": _now_iso(), "state": "idle",
                        "watcher": self.watcher_kind, "vault": str(self.config.vault)}
+        abnormal = previous.get("state") not in (None, "stopped")
+        if abnormal:
+            # The last daemon never reached finish(): killed, OOM-killed, or
+            # the machine went down. We hold the instance lock, so it is gone.
+            self.status["previous_exit"] = {
+                "pid": previous.get("pid"), "state": previous.get("state"),
+                "started_at": previous.get("started_at"), "last_event": previous.get("last_event"),
+                "last_event_at": previous.get("last_event_at"), "sync_started_at": previous.get("sync_started_at"),
+                "detected_at": _now_iso(),
+            }
         self._save_status()
         self.emit("started", pid=os.getpid(), vault=str(self.config.vault), watcher=self.watcher_kind)
+        if abnormal:
+            during = " during a sync" if previous.get("state") == "syncing" else ""
+            self.emit("warning", code="previous_exit_abnormal", previous=self.status["previous_exit"],
+                      message=f"the previous daemon (pid {previous.get('pid')}) ended without stopping{during}; "
+                              "syncing now to reconcile its state")
         if not self._configured():
             self.emit("warning", code="sync_not_configured",
                       message="sync is not initialized for this vault; run bindery sync init --remote ... --write")
@@ -597,6 +720,17 @@ class Daemon:
             self.stop.set()
             self.finish()
         return 0
+
+
+def _describe_exit(code: int | None) -> str:
+    if code is not None and code < 0:
+        try:
+            name = signal.Signals(-code).name
+        except ValueError:
+            name = f"signal {-code}"
+        hint = " (possibly the out-of-memory killer)" if name == "SIGKILL" else ""
+        return f"killed by {name}{hint}"
+    return f"exit status {code} without a result"
 
 
 def _iso_after(wall_now: float, seconds: float) -> str:

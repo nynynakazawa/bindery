@@ -804,6 +804,9 @@ def cmd_sync(args: argparse.Namespace) -> int:
         key_store=getattr(args, "key_store", None),
         include_paths=getattr(args, "json", False),
         hold_secrets=hold_secrets,
+        # The daemon runs each sync as this command; give it the patience
+        # it had when it synced in-process, behind a hook's `sync --now`.
+        lock_timeout=30.0 if os.environ.get("BINDERY_DAEMON_CHILD") == "1" else 10.0,
     )
     return _sync_result_output(result, json_output=getattr(args, "json", False))
 
