@@ -77,7 +77,7 @@ def _push_commit_without(tmp_path: Path, remote: Path, obj: str, *, manifest: by
     not carry.
     """
     scratch = tmp_path / f"scratch-{obj[:6]}"
-    subprocess.run(["git", "clone", "-q", str(remote), str(scratch)], check=True, capture_output=True)
+    subprocess.run(["git", "clone", "-q", "-b", "main", str(remote), str(scratch)], check=True, capture_output=True)
     _git(scratch, "rm", "-q", f"objects/{obj}.enc")
     if manifest is not None:
         (scratch / "manifest.enc").write_bytes(manifest)
@@ -228,7 +228,7 @@ def test_an_object_no_copy_exists_for_stays_blocked_with_the_reason(tmp_path):
     new_doc = sync._manifest_document(files, generation + 1, manifest_hash)
     blob = sync.encrypt_manifest(master, sync_id, generation + 1, sync._json_bytes(new_doc))
     scratch = tmp_path / "scratch"
-    subprocess.run(["git", "clone", "-q", str(remote), str(scratch)], check=True, capture_output=True)
+    subprocess.run(["git", "clone", "-q", "-b", "main", str(remote), str(scratch)], check=True, capture_output=True)
     (scratch / "manifest.enc").write_bytes(blob)
     _git(scratch, "add", "manifest.enc")
     _git(scratch, "commit", "-q", "-m", "ghost")

@@ -327,8 +327,9 @@ def _git_options(paths: SyncPaths) -> list[str]:
         # must not leave the object store or a ref pointing at an object
         # whose file was never written out. Git's default fsyncs packs and
         # refs but not loose objects, and a small fetch unpacks to loose ones.
+        # Not core.fsyncMethod=batch: its temporary object directory pushes
+        # paths under the state directory past MAX_PATH on Windows.
         "-c", "core.fsync=committed",
-        "-c", "core.fsyncMethod=batch",
         # Keep any automatic gc inside the sync lock instead of detaching it
         # to repack while the next git command of the same sync reads.
         "-c", "gc.autoDetach=false",
