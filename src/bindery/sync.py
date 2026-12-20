@@ -323,6 +323,15 @@ def _git_options(paths: SyncPaths) -> list[str]:
         "-c", f"core.hooksPath={hooks}",
         "-c", "core.symlinks=false",
         "-c", "core.excludesFile=",
+        # A hard reset of the machine (a VM rebooted under memory pressure)
+        # must not leave the object store or a ref pointing at an object
+        # whose file was never written out. Git's default fsyncs packs and
+        # refs but not loose objects, and a small fetch unpacks to loose ones.
+        "-c", "core.fsync=committed",
+        "-c", "core.fsyncMethod=batch",
+        # Keep any automatic gc inside the sync lock instead of detaching it
+        # to repack while the next git command of the same sync reads.
+        "-c", "gc.autoDetach=false",
     ]
 
 
@@ -370,11 +379,29 @@ def _git_text(paths: SyncPaths, *args: str, check: bool = True) -> str:
     return _git(paths, *args, check=check).stdout.decode("utf-8", "replace").strip()
 
 
+class GitReadError(SyncError):
+    """Git could not read a blob that may well exist.
+
+    Distinct from absence: a git process that ran out of memory, was killed
+    by the OOM killer, or met a damaged object store says nothing about what
+    the commit contains. Treating that as "missing" turned a passing memory
+    spike into a blocked sync that waited for a person.
+    """
+
+
 def _git_show(paths: SyncPaths, revision: str, name: str) -> bytes:
+    """The bytes of ``name`` at ``revision``; ``b""`` only if the commit lacks it.
+
+    Any other failure raises :class:`GitReadError`, a retryable error.
+    """
     result = _git(paths, "show", f"{revision}:{name}", check=False)
-    if result.returncode:
+    if not result.returncode:
+        return result.stdout
+    listing = _git(paths, "ls-tree", "--name-only", revision, "--", name, check=False)
+    if not listing.returncode and not listing.stdout.strip():
         return b""
-    return result.stdout
+    detail = result.stderr.decode("utf-8", "replace") or f"exit status {result.returncode}"
+    raise GitReadError(f"git could not read {name} at {revision[:12]}: {_short_error(detail)}")
 
 
 def _git_head(paths: SyncPaths, revision: str = "HEAD") -> str | None:
@@ -1048,10 +1075,19 @@ def _manifest_candidates(paths: SyncPaths, master: bytes, sync_id: str, commit: 
     return candidates
 
 
+class ObjectMissing(SyncBlocked):
+    """A manifest names an encrypted object its commit does not contain."""
+
+
+#: How many earlier commits that touched one object are searched for a copy
+#: of the version a manifest names before giving up on it.
+OBJECT_HISTORY_LIMIT = 64
+
+
 def _read_object_at(paths: SyncPaths, master: bytes, sync_id: str, commit: str, obj: str) -> bytes:
     blob = _git_show(paths, commit, f"objects/{obj}.enc")
     if not blob:
-        raise SyncBlocked(f"encrypted object {obj} is missing")
+        raise ObjectMissing(f"encrypted object {obj} is missing")
     return decrypt_object(master, sync_id, obj, blob)
 
 
@@ -1061,18 +1097,117 @@ def _read_local_object(paths: SyncPaths, master: bytes, sync_id: str, obj: str) 
         commit = _git_head(paths)
         if commit:
             return _read_object_at(paths, master, sync_id, commit, obj)
-        raise SyncBlocked(f"encrypted object {obj} is missing")
+        raise ObjectMissing(f"encrypted object {obj} is missing")
     return decrypt_object(master, sync_id, obj, path.read_bytes())
 
 
-def _content_for_entry(paths: SyncPaths, master: bytes, sync_id: str, entry: dict | None, *, commit: str | None = None) -> bytes | None:
+def _matches_entry(data: bytes | None, entry: dict) -> bool:
+    return data is not None and _sha256(data) == entry.get("sha256") and len(data) == int(entry.get("size", -1))
+
+
+def _recover_entry_content(paths: SyncPaths, master: bytes, sync_id: str, entry: dict, obj: str,
+                           *, commit: str, vault_file: Path | None) -> tuple[bytes, str] | None:
+    """Find the exact bytes ``entry`` names somewhere other than ``commit``.
+
+    The manifest is authenticated and carries the SHA-256 and size of every
+    version, so any copy that matches both is that version, wherever it was
+    found. Nothing here guesses or picks a "close enough" version: a copy is
+    used only on an exact match, otherwise the caller stays blocked.
+
+    Sources, cheapest first: this machine's own ciphertext in the private
+    repository, the plaintext in the vault (the version is often already
+    here, written by an earlier sync of this machine), and the same object
+    in earlier commits of the remote's history.
+
+    Returns ``None`` only when every source was read and none matched; a
+    source git could not read raises :class:`GitReadError` instead.
+    """
+    local = paths.repo / "objects" / f"{obj}.enc"
+    try:
+        if local.is_file():
+            data = decrypt_object(master, sync_id, obj, local.read_bytes())
+            if _matches_entry(data, entry):
+                return data, "local object"
+    except (OSError, SyncBlocked):
+        pass
+    if vault_file is not None:
+        try:
+            if vault_file.is_file() and not vault_file.is_symlink():
+                data = _vault_bytes(vault_file)
+                if _matches_entry(data, entry):
+                    return data, "vault"
+        except OSError:
+            pass
+    history = _git(paths, "rev-list", f"--max-count={OBJECT_HISTORY_LIMIT}", commit, "--",
+                   f"objects/{obj}.enc", check=False)
+    if history.returncode:
+        detail = history.stderr.decode("utf-8", "replace") or f"exit status {history.returncode}"
+        raise GitReadError(f"git could not list the history of object {obj}: {_short_error(detail)}")
+    incomplete: GitReadError | None = None
+    for older in history.stdout.decode("ascii", "replace").split():
+        if older == commit:
+            continue
+        try:
+            data = _read_object_at(paths, master, sync_id, older, obj)
+        except GitReadError as exc:
+            incomplete = exc
+            continue
+        except SyncError:
+            continue
+        if _matches_entry(data, entry):
+            return data, "history"
+    if incomplete is not None:
+        # Not "no copy exists": part of the history could not be read, so
+        # the answer is unknown and the sync must retry, not block.
+        raise incomplete
+    return None
+
+
+def _recovered_publish_content(paths: SyncPaths, master: bytes, sync_id: str, entry: dict | None,
+                               commit: str | None) -> bytes | None:
+    """The exact bytes of a version republished as-is, from wherever a copy is.
+
+    A held or lease-deferred path republishes the shared version rather than
+    the file on disk. When the remote commit lacked that version's object,
+    only the recovery sources still have it.
+    """
+    obj = str((entry or {}).get("object", ""))
+    if not entry or not commit or not re.fullmatch(r"[0-9a-f]{32}", obj):
+        return None
+    found = _recover_entry_content(paths, master, sync_id, entry, obj, commit=commit, vault_file=None)
+    return found[0] if found else None
+
+
+def _content_for_entry(paths: SyncPaths, master: bytes, sync_id: str, entry: dict | None, *, commit: str | None = None,
+                       vault_file: Path | None = None, recovered: list[str] | None = None) -> bytes | None:
+    """The plaintext ``entry`` names, read from ``commit`` (or the local repository).
+
+    When ``commit`` lacks the object, or git fails to read it, the exact
+    version is looked for elsewhere (see :func:`_recover_entry_content`). The
+    object id is appended to ``recovered`` so the caller can republish it.
+    Only when no exact copy exists does an absent object stay blocking; a git
+    read failure stays an ordinary, retried error.
+    """
     if not entry:
         return None
     obj = str(entry.get("object", ""))
     if not re.fullmatch(r"[0-9a-f]{32}", obj):
         raise SyncBlocked("manifest contains an invalid object id")
-    data = _read_object_at(paths, master, sync_id, commit, obj) if commit else _read_local_object(paths, master, sync_id, obj)
-    if _sha256(data) != entry.get("sha256") or len(data) != int(entry.get("size", -1)):
+    try:
+        data = _read_object_at(paths, master, sync_id, commit, obj) if commit else _read_local_object(paths, master, sync_id, obj)
+    except (ObjectMissing, GitReadError) as exc:
+        found = _recover_entry_content(paths, master, sync_id, entry, obj, commit=commit, vault_file=vault_file) if commit else None
+        if found is None:
+            if isinstance(exc, ObjectMissing):
+                raise ObjectMissing(
+                    f"encrypted object {obj} is missing from the remote commit and no matching copy "
+                    "exists on this machine or in the remote history"
+                ) from exc
+            raise
+        data, _source = found
+        if recovered is not None:
+            recovered.append(obj)
+    if not _matches_entry(data, entry):
         raise SyncBlocked("manifest object hash or size does not match")
     return data
 
@@ -1125,6 +1260,9 @@ class SyncPlan:
     pending_merges: list[dict] = field(default_factory=list)
     #: Conflicts that were kept as two versions and need a person (§7.4).
     merge_reports: list[dict] = field(default_factory=list)
+    #: Objects the remote commit lacked (or git could not read) whose exact
+    #: version was found elsewhere; the next commit republishes them.
+    recovered_objects: list[str] = field(default_factory=list)
 
 
 def _conflict_entry(data: bytes, template: dict | None = None) -> dict:
@@ -1252,7 +1390,11 @@ def _plan(config, paths: SyncPaths, master: bytes, sync_id: str, base_doc: dict,
         if rel in local_files:
             local_content[rel] = _vault_bytes(config.vault / rel)
         if rel in remote_files:
-            remote_content[rel] = _content_for_entry(paths, master, sync_id, remote_files[rel], commit=remote_commit)
+            remote_content[rel] = _content_for_entry(
+                paths, master, sync_id, remote_files[rel], commit=remote_commit,
+                vault_file=None if _unwritable_here(rel) else config.vault / rel,
+                recovered=plan.recovered_objects,
+            )
             if rel.lower().endswith(".md") and remote_content[rel] is not None:
                 try:
                     if contains_secret(remote_content[rel].decode("utf-8")):
@@ -1610,6 +1752,7 @@ def _transaction_from_plan(paths: SyncPaths, plan: SyncPlan, master: bytes, sync
         "merged_paths": plan.merged_paths,
         "pending_merges": plan.pending_merges,
         "merge_reports": plan.merge_reports,
+        "recovered_objects": plan.recovered_objects,
         "key_id": key_id.hex(),
     }
     _write_json(paths.transaction, transaction)
@@ -1643,6 +1786,7 @@ def _plan_from_transaction(transaction: dict) -> SyncPlan:
         merged_paths=[str(p) for p in transaction.get("merged_paths", []) if isinstance(p, str)],
         pending_merges=[p for p in transaction.get("pending_merges", []) if isinstance(p, dict)],
         merge_reports=[p for p in transaction.get("merge_reports", []) if isinstance(p, dict)],
+        recovered_objects=[str(o) for o in transaction.get("recovered_objects", []) if isinstance(o, str)],
     )
 
 
@@ -1666,9 +1810,16 @@ def _planned_data(paths: SyncPaths, master: bytes, sync_id: str, item: PlanItem)
     if not item.object_id:
         raise SyncBlocked(f"sync transaction has no object for {item.path}")
     object_path = paths.repo / "objects" / f"{item.object_id}.enc"
-    if not object_path.exists():
-        raise SyncBlocked(f"sync transaction object is missing for {item.path}")
-    return decrypt_object(master, sync_id, item.object_id, object_path.read_bytes())
+    # The persisted plan cannot be finished as recorded. Nothing has been
+    # written for this item yet (its expected hash was just checked), so a
+    # fresh plan from the vault as it is now loses nothing; blocking here left
+    # a sync stopped after an interrupted run until someone deleted the file.
+    try:
+        return decrypt_object(master, sync_id, item.object_id, object_path.read_bytes())
+    except FileNotFoundError as exc:
+        raise PlanChanged(f"sync transaction object is missing for {item.path}") from exc
+    except SyncBlocked as exc:
+        raise PlanChanged(f"sync transaction object is unreadable for {item.path}") from exc
 
 
 def _remember_remote_writes(paths: SyncPaths, state: dict, transaction: dict, files: dict,
@@ -1764,7 +1915,9 @@ def _apply_plan(config, paths: SyncPaths, plan: SyncPlan, master: bytes, sync_id
             else:
                 data = _planned_data(paths, master, sync_id, item)
                 if _sha256(data) != str(transaction_item(transaction, item.path).get("write_sha256")):
-                    raise SyncBlocked(f"sync transaction object hash does not match: {item.path}")
+                    # Object ids are per path, so a later step can replace
+                    # the object a stale plan recorded. Replan, as above.
+                    raise PlanChanged(f"sync transaction object hash does not match: {item.path}")
                 target.parent.mkdir(parents=True, exist_ok=True)
                 if target.is_symlink():
                     raise PlanChanged(f"refusing to replace symlink: {item.path}")
@@ -1942,6 +2095,89 @@ def sync_lock(config, timeout: float = 10.0):
     return file_lock(lock, Path(config.state_dir), timeout)
 
 
+#: A git lock file older than this is a leftover even without other evidence:
+#: no git command of a sync runs this long.
+STALE_GIT_LOCK_SECONDS = 15 * 60
+#: After an interrupted run, how old a lock must be before it is removed.
+#: git runs in its own process group, so it can outlive a sync killed by the
+#: OOM killer and still be finishing; a local git command holds its lock for
+#: well under this. A younger lock fails this run with an ordinary, retried
+#: error and is removed by the next one.
+INTERRUPTED_GIT_LOCK_SECONDS = 2 * MAX_GIT_TIMEOUT
+
+
+def _clear_stale_git_locks(paths: SyncPaths, *, interrupted: bool) -> tuple[list[str], list[str]]:
+    """Remove lock files a killed git process left in the private repository.
+
+    Git creates ``index.lock`` and ``<ref>.lock`` for the length of one
+    command and removes them on exit, but not when it is killed (an OOM kill,
+    ``kill -9``, a VM reset). Every later ``git add``, ``update-ref`` and
+    ``fetch`` then fails with "File exists" until someone deletes the file.
+    Only call this while holding the sync lock: every git command that writes
+    to this repository is started under it. A lock is removed only once it is
+    old enough that the command which took it cannot still be running - a
+    minute or so when the previous sync is known to have been interrupted,
+    otherwise :data:`STALE_GIT_LOCK_SECONDS`.
+    """
+    git_dir = paths.repo / ".git"
+    if not git_dir.is_dir():
+        return [], []
+    candidates = [git_dir / name for name in ("index.lock", "HEAD.lock", "packed-refs.lock", "shallow.lock", "config.lock")]
+    refs = git_dir / "refs"
+    if refs.is_dir():
+        candidates.extend(refs.rglob("*.lock"))
+    removed: list[str] = []
+    kept: list[str] = []
+    now = time.time()
+    minimum_age = INTERRUPTED_GIT_LOCK_SECONDS if interrupted else STALE_GIT_LOCK_SECONDS
+    for lock in candidates:
+        try:
+            if not lock.is_file():
+                continue
+            name = lock.relative_to(git_dir).as_posix()
+            if now - lock.stat().st_mtime < minimum_age:
+                kept.append(name)
+                continue
+            lock.unlink()
+            removed.append(name)
+        except OSError:
+            continue
+    return removed, kept
+
+
+def _begin_sync_run(paths: SyncPaths, state: dict) -> None:
+    """Record that a sync owns the state, after reconciling one that died.
+
+    ``sync_in_progress`` is set while the sync lock is held and removed on
+    every way out of :func:`run_sync` that Python sees. Finding it here, with
+    the lock now ours, means the previous run ended without saying so - an
+    OOM kill, ``kill -9``, a power cut. That run's leftovers are cleared
+    before this one starts, and the fact is kept in ``last_interrupted`` for
+    ``sync status``. The ``blocked`` or ``error`` state it left is not trusted
+    either way: this run replaces it with its own result.
+    """
+    previous = state.get("sync_in_progress")
+    interrupted = isinstance(previous, dict)
+    # A lock too young to remove when the interruption was found stays
+    # suspect until a later run can remove it.
+    removed, kept = _clear_stale_git_locks(paths, interrupted=interrupted or bool(state.get("git_locks_suspect")))
+    if interrupted and kept:
+        state["git_locks_suspect"] = True
+    elif not kept:
+        state.pop("git_locks_suspect", None)
+    if removed and isinstance(state.get("last_interrupted"), dict) and not interrupted:
+        state["last_interrupted"]["git_locks_removed"] = sorted(set(state["last_interrupted"].get("git_locks_removed", [])) | set(removed))
+    if interrupted:
+        state["last_interrupted"] = {
+            "started_at": previous.get("started_at"),
+            "pid": previous.get("pid"),
+            "detected_at": _now(),
+            "git_locks_removed": removed,
+        }
+    state["sync_in_progress"] = {"pid": os.getpid(), "started_at": _now()}
+    _save_state(paths, state)
+
+
 def _check_rollback(state: dict, remote_doc: dict | None, remote_hash: str | None, generation: int | None,
                     *, paths: SyncPaths | None = None, master: bytes | None = None, sync_id: str = "",
                     remote_commit: str | None = None) -> None:
@@ -2103,6 +2339,10 @@ def _status_from_state(config, state: dict | None = None, *, include_paths: bool
             if isinstance(state.get("merge_auth_required"), dict) else None
         ),
         "error": state.get("last_error") or state.get("blocked_reason"),
+        # A previous sync that ended without recording it (killed, power
+        # lost), as found and cleaned up by the next one.
+        "last_interrupted": state.get("last_interrupted") if isinstance(state.get("last_interrupted"), dict) else None,
+        "recovered_objects": state.get("recovered_objects") if isinstance(state.get("recovered_objects"), dict) else None,
     }
     if include_paths:
         status["held_paths"] = _safe_state_paths(state.get("held_secrets"))
@@ -2336,6 +2576,7 @@ def run_sync(config, *, allow_public_host: bool = False, key_store: str | None =
     attempted_at = _now()
     state["last_attempt"] = attempted_at
     requested_hold = _hold_secrets(hold_secrets)
+    recorded = {"saved": False}
     try:
         _key_store_choice(key_store)
         if (config.vault / ".git").exists():
@@ -2352,12 +2593,13 @@ def run_sync(config, *, allow_public_host: bool = False, key_store: str | None =
         _register_machine(config, label, write=False)
         with vault_lock(config):
             _register_machine(config, label, write=True)
-        with sync_lock(config, timeout=lock_timeout):
+        with sync_lock(config, timeout=lock_timeout), _failures_recorded(paths, lambda: state, recorded):
             with vault_lock(config):
                 normalized_names = _normalize_unicode_names(config)
             # Another run can finish while this process waits for the lock.
             state = _load_state(paths)
             state["last_attempt"] = attempted_at
+            _begin_sync_run(paths, state)
             hold_secrets = requested_hold or bool(state.get("hold_secrets_on_first_sync"))
             for _attempt in range(MAX_SYNC_ATTEMPTS):
                 aliases = _live_case_aliases(config, _case_aliases(state))
@@ -2567,7 +2809,13 @@ def run_sync(config, *, allow_public_host: bool = False, key_store: str | None =
                 } == {
                     path: entry.get("sha256") for path, entry in remote_files.items()
                 }
-                if remote_head is not None and not plan.conflicts and transport_same and not leases_stale and (local_head is None or local_head == remote_head):
+                # A remote commit that lacked objects its own manifest names
+                # is republished whole, so other machines stop tripping on it.
+                repair = bool(plan.recovered_objects)
+                if repair:
+                    state["recovered_objects"] = {"at": _now(), "count": len(set(plan.recovered_objects)),
+                                                  "remote_commit": remote_head}
+                if remote_head is not None and not repair and not plan.conflicts and transport_same and not leases_stale and (local_head is None or local_head == remote_head):
                     if local_head is None:
                         _git(paths, "update-ref", f"refs/heads/{DEFAULT_BRANCH}", remote_head)
                         local_head = remote_head
@@ -2592,6 +2840,9 @@ def run_sync(config, *, allow_public_host: bool = False, key_store: str | None =
                         generation,
                         previous_hash,
                         reuse_commit=remote_head or local_head,
+                        read_previous=lambda rel: _recovered_publish_content(
+                            paths, master, str(state["sync_id"]), publish_files.get(rel), remote_head or local_head,
+                        ),
                         leases=publish_leases,
                     )
                     _record_encryptions(state, key_id, encrypted)
@@ -2674,8 +2925,9 @@ def run_sync(config, *, allow_public_host: bool = False, key_store: str | None =
                 key_id = derive_keys(master)[2].hex()
                 if int(state.get("encryption_counts", {}).get(key_id, 0)) >= 2**32:
                     state["last_error"] = "encryption count reached 2^32; rekey is required"
-                _save_state(paths, state)
                 paths.transaction.unlink(missing_ok=True)
+                state.pop("sync_in_progress", None)
+                _save_state(paths, state)
                 status = _status_from_state(config, state, include_paths=include_paths)
                 return SyncResult(1 if index_status == "error" else 0, status, "sync complete")
             raise SyncBlocked("vault changed during application; three rescans were exhausted")
@@ -2684,22 +2936,71 @@ def run_sync(config, *, allow_public_host: bool = False, key_store: str | None =
         # Another sync or index run holds the lock and owns the state file.
         # Writing "blocked" here would race with it and show a stop that is
         # not one; report the skip and leave the state to the running owner.
+        # (A run that held the sync lock released its marker under it.)
         status = _status_from_state(config, include_paths=include_paths)
         status["skipped"] = _short_error(exc)
         return SyncResult(2, status, "another sync is running; skipped")
     except SyncBlocked as exc:
-        state.update({"git": "blocked", "blocked_reason": _short_error(exc), "last_error": _short_error(exc)})
-        _save_state(paths, state)
+        if not recorded["saved"]:
+            _record_failure(state, exc)
+            _save_state(paths, state)
         status = _status_from_state(config, state, include_paths=include_paths)
         status["error"] = _short_error(exc)
         return SyncResult(2, status, _short_error(exc))
     except (SyncError, OSError) as exc:
-        offline = _is_offline_error(str(exc))
-        state.update({"git": "offline" if offline else "error", "last_error": _short_error(exc)})
-        _save_state(paths, state)
+        if not recorded["saved"]:
+            _record_failure(state, exc)
+            _save_state(paths, state)
         status = _status_from_state(config, state, include_paths=include_paths)
         status["error"] = _short_error(exc)
         return SyncResult(1, status, _short_error(exc))
+
+
+def _record_failure(state: dict, exc: BaseException) -> None:
+    """Write the outcome of a failed run into ``state`` (the caller saves it)."""
+    if _owns_run_marker(state):
+        state.pop("sync_in_progress", None)
+    if isinstance(exc, LockTimeout):
+        return
+    if isinstance(exc, SyncBlocked):
+        state.update({"git": "blocked", "blocked_reason": _short_error(exc), "last_error": _short_error(exc)})
+    elif isinstance(exc, (SyncError, OSError)):
+        offline = _is_offline_error(str(exc))
+        # Not blocked: a retryable failure replaces a stale blocked reason
+        # rather than leaving it on display next to a different error.
+        state.update({"git": "offline" if offline else "error", "last_error": _short_error(exc), "blocked_reason": None})
+    else:
+        # A bug, not a sync condition: the traceback still reaches the
+        # caller, but the state says what happened instead of showing a stale
+        # success or a stale "blocked".
+        state.update({"git": "error", "blocked_reason": None,
+                      "last_error": _short_error(f"unexpected {exc.__class__.__name__}: {exc}")})
+
+
+@contextmanager
+def _failures_recorded(paths: SyncPaths, current_state: Callable[[], dict], recorded: dict):
+    """Save a failed run's state while the sync lock is still held.
+
+    Entered inside ``sync_lock`` so it exits first: the result is written
+    before the lock is released, and cannot land on top of the state of a
+    sync that took the lock in the meantime. ``KeyboardInterrupt`` and other
+    non-``Exception`` exits keep the run marker, so the next run treats this
+    one as interrupted and cleans up after it.
+    """
+    try:
+        yield
+    except Exception as exc:
+        state = current_state()
+        if _owns_run_marker(state):
+            _record_failure(state, exc)
+            _save_state(paths, state)
+            recorded["saved"] = True
+        raise
+
+
+def _owns_run_marker(state: dict) -> bool:
+    marker = state.get("sync_in_progress")
+    return isinstance(marker, dict) and marker.get("pid") == os.getpid()
 
 
 def key_export(config) -> str:
